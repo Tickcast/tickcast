@@ -1342,7 +1342,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tickcast-protocol",
  "tokio",
  "tokio-tungstenite 0.26.2",
 ]
