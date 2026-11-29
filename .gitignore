@@ -1,0 +1,8 @@
+/target
+.env
+.env.*
+.DS_Store
+
+# Personal Claude Code overrides; the shared config in .claude/ is committed.
+CLAUDE.local.md
+.claude/settings.local.json

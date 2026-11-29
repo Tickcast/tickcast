@@ -1,0 +1,92 @@
+# Fanout protocol, version 1
+
+The code-level source of truth is the `fanout-protocol` crate. This document
+describes the same thing for people writing clients in other languages.
+
+## Transport
+
+- Endpoint: `GET /v1/ws`, upgraded to a WebSocket.
+- Every application frame is a WebSocket **text** frame holding one JSON
+  object with an `op` field. Binary frames are rejected with an `err` frame.
+- Client frames are limited to 4096 bytes.
+
+## Authentication
+
+When the server has a JWT secret, the connection must present an HS256 token,
+either as `?token=<JWT>` or as an `Authorization: Bearer <JWT>` header. A
+missing, malformed or expired token fails the upgrade with HTTP 401.
+
+Claims:
+
+| Claim | Required | Meaning |
+|---|---|---|
+| `exp` | yes | Expiry, seconds since the Unix epoch |
+| `sub` | no | Subject, used in server logs |
+| `channels` | no | Allowed channels: exact names, or a prefix ending in `*`. Absent means all channels. |
+
+## Channel names
+
+1 to 128 bytes of ASCII letters, digits and `_ - : . = @ /`.
+
+## Client to server
+
+| Frame | Meaning |
+|---|---|
+| `{"op":"sub","ch":"<channel>","id":1}` | Subscribe. `id` is optional and echoed in the reply. |
+| `{"op":"unsub","ch":"<channel>","id":2}` | Unsubscribe. |
+| `{"op":"ping"}` | Keepalive; the server replies `{"op":"pong"}`. |
+
+## Server to client
+
+| Frame | Meaning |
+|---|---|
+| `{"op":"hello","sid":42,"v":1,"ping_interval_s":25}` | First frame on every connection. |
+| `{"op":"sub_ok","ch":"...","seq":17,"id":1}` | Subscribed. `seq` is the channel's latest sequence number. |
+| `{"op":"unsub_ok","ch":"...","id":2}` | Unsubscribed. |
+| `{"op":"msg","ch":"...","seq":18,"data":<json>}` | A published message. `data` is byte-for-byte what was published. |
+| `{"op":"pong"}` | Reply to `ping`. |
+| `{"op":"err","code":"...","msg":"...","ch":"...","id":1}` | A request failed. The connection stays open. |
+
+Error codes: `bad_request`, `invalid_channel`, `forbidden`, `limit_exceeded`.
+
+## Delivery semantics
+
+- **Ordering.** Messages on one channel arrive in `seq` order. `seq` starts
+  at 1 and increases by one per message for as long as the server keeps the
+  channel in memory. It resets when the server restarts.
+- **Last value.** Unless the server runs with `--no-retain`, a new subscriber
+  receives `sub_ok` followed by the channel's most recent `msg`, if there is
+  one.
+- **At most once.** A message is delivered at most once. A gap in `seq`
+  means the client was too slow and messages were dropped; with
+  `--slow-consumer disconnect` the server instead closes the connection with
+  code 1008.
+- **Keepalive.** The server sends a WebSocket ping every `ping_interval_s`
+  seconds and closes connections that stay silent for two intervals. Browsers
+  answer pings automatically.
+- **Shutdown.** On graceful shutdown the server closes with code 1001;
+  clients should reconnect with backoff.
+
+## Publishing
+
+`POST /v1/publish`, with `Authorization: Bearer <API key>` when a key is set.
+
+```json
+{"channel": "match:123", "data": {"home": 1.85}}
+```
+
+`data` is any JSON value up to `--max-payload-bytes`. Response:
+
+```json
+{"seq": 18, "delivered": 1042, "dropped": 0}
+```
+
+`delivered` counts subscribers whose queue accepted the frame; `dropped`
+counts subscribers that were too slow. A `seq` of 0 means nobody was
+subscribed and retention is off.
+
+| Status | Cause |
+|---|---|
+| 400 | Malformed body or invalid channel name |
+| 401 | Missing or wrong API key |
+| 413 | Payload too large |

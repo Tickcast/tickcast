@@ -1,0 +1,41 @@
+[package]
+name = "fanout-server"
+description = "Fanout: a self-hosted realtime WebSocket fan-out gateway in a single binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "fanout"
+path = "src/main.rs"
+
+[features]
+default = ["redis"]
+# Ingest messages from Redis pub/sub in addition to the HTTP publish API.
+redis = ["dep:redis"]
+
+[dependencies]
+fanout-core.workspace = true
+fanout-protocol.workspace = true
+
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+jsonwebtoken.workspace = true
+redis = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dev-dependencies]
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true

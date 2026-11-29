@@ -1,0 +1,175 @@
+//! HTTP surface: publish API, health check, metrics and the WebSocket route.
+
+use std::fmt::Write as _;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::auth::api_key_matches;
+use crate::state::AppState;
+use crate::ws;
+
+/// Room for the JSON envelope around a maximum-size payload.
+const ENVELOPE_OVERHEAD_BYTES: usize = 1024;
+
+pub(crate) fn router(state: Arc<AppState>) -> Router {
+    let body_limit = state.config.max_payload_bytes + ENVELOPE_OVERHEAD_BYTES;
+    Router::new()
+        .route("/v1/ws", get(ws::upgrade))
+        .route("/v1/publish", post(publish))
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
+        .layer(DefaultBodyLimit::max(body_limit))
+        .with_state(state)
+}
+
+/// Extracts the token from an `Authorization: Bearer <token>` header.
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+#[derive(Deserialize)]
+struct PublishRequest {
+    channel: String,
+    data: Box<RawValue>,
+}
+
+#[derive(Serialize)]
+struct PublishResponse {
+    seq: u64,
+    delivered: u64,
+    dropped: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ApiError {
+    #[error("missing or invalid API key")]
+    Unauthorized,
+    #[error("invalid request body: {0}")]
+    BadBody(#[from] serde_json::Error),
+    #[error("payload is larger than {0} bytes")]
+    PayloadTooLarge(usize),
+    #[error(transparent)]
+    Channel(#[from] fanout_protocol::ChannelError),
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: String,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::BadBody(_) | Self::Channel(_) => StatusCode::BAD_REQUEST,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        };
+        let body = ErrorBody {
+            error: self.to_string(),
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+async fn publish(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<PublishResponse>, ApiError> {
+    if !api_key_matches(state.config.api_key.as_deref(), bearer(&headers)) {
+        return Err(ApiError::Unauthorized);
+    }
+    let request: PublishRequest = serde_json::from_slice(&body)?;
+    let limit = state.config.max_payload_bytes;
+    if request.data.get().len() > limit {
+        return Err(ApiError::PayloadTooLarge(limit));
+    }
+    let outcome = state.publish(&request.channel, request.data)?;
+    Ok(Json(PublishResponse {
+        seq: outcome.seq,
+        delivered: outcome.delivered,
+        dropped: outcome.dropped,
+    }))
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let stats = state.hub.stats();
+    let connections = state.connections.load(Ordering::Relaxed);
+    let series: [(&str, &str, &str, u64); 7] = [
+        (
+            "fanout_connections",
+            "gauge",
+            "Open WebSocket connections.",
+            connections,
+        ),
+        (
+            "fanout_channels",
+            "gauge",
+            "Channels held in memory.",
+            stats.channels,
+        ),
+        (
+            "fanout_subscriptions",
+            "gauge",
+            "Active subscriptions.",
+            stats.subscriptions,
+        ),
+        (
+            "fanout_messages_published_total",
+            "counter",
+            "Messages accepted for publishing.",
+            stats.published,
+        ),
+        (
+            "fanout_messages_delivered_total",
+            "counter",
+            "Frames queued to subscribers.",
+            stats.delivered,
+        ),
+        (
+            "fanout_messages_dropped_total",
+            "counter",
+            "Frames dropped for slow subscribers.",
+            stats.dropped,
+        ),
+        (
+            "fanout_slow_consumers_disconnected_total",
+            "counter",
+            "Subscribers disconnected for being slow.",
+            stats.kicked,
+        ),
+    ];
+
+    let mut body = String::with_capacity(1024);
+    for (name, kind, help, value) in series {
+        // Writing to a String cannot fail.
+        let _ = writeln!(
+            body,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+        );
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}

@@ -1,0 +1,165 @@
+# Fanout
+
+A self-hosted realtime WebSocket gateway in a single binary. Your backend
+publishes an event once; Fanout delivers it to every subscribed client.
+
+It is built for feeds where one update goes to a very large audience: live
+odds, sports scores, market data, dashboards. It is written in Rust, has no
+garbage collector pauses and needs no other service to run on one node.
+
+> **Status: early (v0.1).** The protocol may still change before 1.0. The name
+> is a working title.
+
+## Why
+
+Hosted realtime services bill per connection, so the invoice grows with your
+audience. A Node.js fleet is cheap to start and expensive to keep alive under
+load. Fanout is the third option: run one small binary on your own machines
+and keep the data inside your network.
+
+## Features
+
+- **Channels and subscriptions** over WebSocket with a small JSON protocol
+  ([docs/protocol.md](docs/protocol.md)).
+- **Two ways to publish:** an HTTP API, or Redis pub/sub if your backend
+  already publishes there.
+- **Last value on subscribe.** A client that joins late immediately gets the
+  channel's most recent message, so a price board is never empty.
+- **Slow consumers cannot hurt fast ones.** Every connection has a bounded
+  queue; a client that falls behind either loses messages or is disconnected,
+  by your choice.
+- **JWT connection tokens** with per-channel permissions, and an API key for
+  publishing.
+- **Prometheus metrics** at `/metrics`, health check at `/healthz`.
+- **One static-ish binary, about 4 MB.** No runtime, no required database.
+
+## Quick start
+
+```sh
+cargo build --release
+
+# Development mode: no authentication. Never use --dev in production.
+./target/release/fanout --dev
+```
+
+Subscribe (any WebSocket client; this uses [websocat](https://github.com/vi/websocat)):
+
+```sh
+websocat ws://127.0.0.1:8080/v1/ws
+{"op":"sub","ch":"match:123"}
+```
+
+Publish:
+
+```sh
+curl -X POST http://127.0.0.1:8080/v1/publish \
+  -H 'content-type: application/json' \
+  -d '{"channel":"match:123","data":{"home":1.85,"away":2.10}}'
+```
+
+The subscriber receives:
+
+```json
+{"op":"msg","ch":"match:123","seq":1,"data":{"home":1.85,"away":2.10}}
+```
+
+### Production
+
+```sh
+fanout --jwt-secret "$JWT_SECRET" --api-key "$API_KEY"
+```
+
+- Clients connect with `ws://host/v1/ws?token=<JWT>` (or an
+  `Authorization: Bearer` header). Tokens are HS256, must carry `exp`, and may
+  carry `channels`, a list of allowed channel names or prefixes such as
+  `"match:*"`. Without `channels`, the token grants every channel.
+- Publishers send `Authorization: Bearer <API key>`.
+- Terminate TLS in front of Fanout (nginx, Caddy, a cloud load balancer).
+- `/metrics` is unauthenticated; keep it on a private network.
+
+### Publishing through Redis
+
+```sh
+fanout --jwt-secret ... --api-key ... --redis-url redis://127.0.0.1:6379
+redis-cli PUBLISH fanout:match:123 '{"home":1.85}'
+```
+
+Fanout pattern-subscribes to `fanout:*` (change it with `--redis-prefix`) and
+strips the prefix to get the channel name.
+
+## Configuration
+
+Every flag has an environment variable. `fanout --help` is the full reference.
+
+| Flag | Environment | Default | Meaning |
+|---|---|---|---|
+| `--listen` | `FANOUT_LISTEN` | `0.0.0.0:8080` | Listen address |
+| `--jwt-secret` | `FANOUT_JWT_SECRET` | none | HS256 secret for connection tokens |
+| `--api-key` | `FANOUT_API_KEY` | none | Key for the publish API |
+| `--dev` | `FANOUT_DEV` | off | Allow starting without the two secrets |
+| `--redis-url` | `FANOUT_REDIS_URL` | none | Enable Redis ingest |
+| `--redis-prefix` | `FANOUT_REDIS_PREFIX` | `fanout:` | Redis channel prefix to forward |
+| `--send-queue` | `FANOUT_SEND_QUEUE` | `256` | Frames buffered per connection |
+| `--slow-consumer` | `FANOUT_SLOW_CONSUMER` | `drop` | `drop` or `disconnect` |
+| `--no-retain` | `FANOUT_NO_RETAIN` | off | Do not keep the last message per channel |
+| `--max-subscriptions` | `FANOUT_MAX_SUBSCRIPTIONS` | `100` | Per connection |
+| `--max-channels` | `FANOUT_MAX_CHANNELS` | `1000000` | Channels held in memory |
+| `--max-payload-bytes` | `FANOUT_MAX_PAYLOAD_BYTES` | `65536` | Largest published payload |
+| `--ping-interval-secs` | `FANOUT_PING_INTERVAL_SECS` | `25` | Keepalive period |
+
+## Benchmarking
+
+The repository ships its own load generator so anyone can reproduce numbers:
+
+```sh
+cargo build --release
+./target/release/fanout --dev &
+
+# Memory per connection: hold 20,000 idle subscribed connections.
+./target/release/fanout-bench -c 20000 --rate 0 --duration 30
+
+# Fan-out: 10,000 subscribers on one channel, 20 messages per second.
+./target/release/fanout-bench -c 10000 --channels 1 --rate 20 --duration 10
+```
+
+Raise the open-file limit first (`ulimit -n 200000`).
+
+**First numbers, not a benchmark claim.** On a laptop, inside a Docker VM
+(8 vCPU), with the load generator competing for the same cores:
+
+| Test | Result |
+|---|---|
+| 20,000 idle subscribed connections | 167 MB resident, about 8.4 KB per connection |
+| 10,000 subscribers on one channel, 20 msg/s | 2,010,000 of 2,010,000 delivered; p50 16 ms, p99 47 ms |
+
+Numbers from dedicated hardware, with the load generator on a separate
+machine and a comparison against other gateways, are on the roadmap.
+
+## Layout
+
+```
+crates/
+  fanout-core      Pub/sub hub. No I/O, no JSON; generic over the frame type.
+  fanout-protocol  Wire protocol types, shared by server and clients.
+  fanout-server    The `fanout` binary: WebSocket, HTTP API, auth, Redis ingest.
+  fanout-bench     The `fanout-bench` load generator.
+docs/protocol.md   Protocol specification.
+```
+
+## Roadmap
+
+- Conflation: when a client is behind, send only the newest value per channel.
+- History and gap recovery on reconnect, using the per-channel `seq`.
+- Delta compression for JSON payloads.
+- Multi-node clustering.
+- JavaScript client SDK.
+- Reproducible benchmarks on dedicated hardware, compared with other gateways.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately, as
+described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[Apache-2.0](LICENSE)
