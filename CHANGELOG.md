@@ -23,6 +23,8 @@ All notable changes to this project are documented here. The format follows
   Centrifugo and Pusher-protocol servers for like-for-like comparisons.
 - `tickcast-bench --ramp-timeout` stops a run whose connections never finish
   opening.
+- `docs/benchmarks.md` and `bench/compare.sh`: a first comparison with
+  Centrifugo, Sockudo and Soketi, and the script that reproduces it.
 
 ### Fixed
 

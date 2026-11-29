@@ -319,12 +319,13 @@ async fn publish_load(args: &Args, shared: &Shared) -> anyhow::Result<u64> {
                 .send()
                 .await
                 .context("publish request failed")?;
-            anyhow::ensure!(
-                response.status().is_success(),
-                "publish rejected with HTTP {}: {}",
-                response.status(),
-                response.text().await.unwrap_or_default()
-            );
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            // Some Pusher-protocol servers report a failure with HTTP 200 and
+            // an error object in the body.
+            let failed = !status.is_success()
+                || (args.protocol == Protocol::Pusher && body.contains("\"error\""));
+            anyhow::ensure!(!failed, "publish rejected with HTTP {status}: {body}");
             published += 1;
         }
     }

@@ -77,7 +77,10 @@ impl Target {
                 None => format!("{base}/v1/ws"),
             },
             Protocol::Centrifugo => format!("{base}/connection/websocket"),
-            Protocol::Pusher => format!("{base}/app/{}?protocol=7", self.app_key),
+            Protocol::Pusher => format!(
+                "{base}/app/{}?protocol=7&client=tickcast-bench&version=0&flash=false",
+                self.app_key
+            ),
         })
     }
 
@@ -258,7 +261,7 @@ fn read_pusher(text: &str, sent_at: &mut Vec<u64>) -> Incoming {
             sent_at.extend(time);
         }
         "pusher_internal:subscription_succeeded" => incoming.subscribed = true,
-        "pusher:ping" => incoming.reply = Some(r#"{"event":"pusher:pong","data":{}}"#),
+        "pusher:ping" => incoming.reply = Some(r#"{"event":"pusher:pong","data":"{}"}"#),
         "pusher:error" => {
             incoming.error = Some(frame.data.map(|d| d.get().to_owned()).unwrap_or_default());
         }
@@ -318,7 +321,7 @@ mod tests {
         );
         assert_eq!(
             url(Protocol::Pusher),
-            "ws://127.0.0.1:8080/app/app-key?protocol=7"
+            "ws://127.0.0.1:8080/app/app-key?protocol=7&client=tickcast-bench&version=0&flash=false"
         );
     }
 

@@ -125,16 +125,23 @@ cargo build --release
 
 Raise the open-file limit first (`ulimit -n 200000`).
 
-**First numbers, not a benchmark claim.** On a laptop, inside a Docker VM
-(8 vCPU), with the load generator competing for the same cores:
+To point the same load at another gateway, use `--protocol centrifugo` or
+`--protocol pusher`.
 
-| Test | Result |
-|---|---|
-| 20,000 idle subscribed connections | 167 MB resident, about 8.4 KB per connection |
-| 10,000 subscribers on one channel, 20 msg/s | 2,010,000 of 2,010,000 delivered; p50 16 ms, p99 47 ms |
+### Results
 
-Numbers from dedicated hardware, with the load generator on a separate
-machine and a comparison against other gateways, are on the roadmap.
+One run on a shared 4 vCPU VPS, each server limited to 1 CPU, all with default
+settings. Method, full tables and caveats are in
+[docs/benchmarks.md](docs/benchmarks.md).
+
+| | Tickcast 0.2.0 | Centrifugo 6.10 | Sockudo 5.2 | Soketi 1.6 |
+|---|---|---|---|---|
+| Memory per idle connection | 8.6 KB | 32 KB | 153 KB | 3.6 KB |
+| 10,000 subscribers on one channel, deliveries per second | 200,700 (target met) | 52,000 | 46,700 | 48,700 |
+| 100 channels, 500 publishes per second: rate sustained | 99% | 81% | 63% | 44% |
+
+Soketi holds an idle connection in less memory than Tickcast. These are not
+numbers from dedicated hardware; that run is on the roadmap.
 
 ## Layout
 
@@ -145,6 +152,8 @@ crates/
   tickcast-server    The `tickcast` binary: WebSocket, HTTP API, auth, Redis ingest.
   tickcast-bench     The `tickcast-bench` load generator.
 docs/protocol.md   Protocol specification.
+docs/benchmarks.md Comparison with other gateways, and how to reproduce it.
+bench/compare.sh   Script that runs the comparison.
 ```
 
 ## Roadmap
@@ -154,7 +163,8 @@ docs/protocol.md   Protocol specification.
 - Delta compression for JSON payloads.
 - Multi-node clustering.
 - JavaScript client SDK.
-- Reproducible benchmarks on dedicated hardware, compared with other gateways.
+- Benchmarks on dedicated hardware with the load generator on its own machine.
+- Lower memory per connection.
 
 ## Contributing
 
