@@ -16,6 +16,11 @@ When the server has a JWT secret, the connection must present an HS256 token,
 either as `?token=<JWT>` or as an `Authorization: Bearer <JWT>` header. A
 missing, malformed or expired token fails the upgrade with HTTP 401.
 
+A connection never outlives its token: when `exp` passes, the server closes
+the connection with code 1008 and reason `token expired`. Clients reconnect
+with a fresh token. Keep the clocks of the token issuer and the gateway in
+sync; there is no leeway.
+
 Claims:
 
 | Claim | Required | Meaning |

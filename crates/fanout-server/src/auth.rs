@@ -1,12 +1,16 @@
 //! Client token verification and publish API key checks.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 
-/// Claims Fanout reads from a connection token. `exp` is mandatory and is
-/// checked by the JWT library.
+/// Claims Fanout reads from a connection token.
 #[derive(Debug, Deserialize)]
 struct Claims {
+    /// Expiry, seconds since the Unix epoch. Checked by the JWT library on
+    /// connect and enforced again for the lifetime of the connection.
+    exp: u64,
     #[serde(default)]
     sub: Option<String>,
     #[serde(default)]
@@ -28,6 +32,8 @@ pub(crate) struct Grant {
     pub(crate) subject: Option<String>,
     /// `None` grants every channel.
     patterns: Option<Vec<String>>,
+    /// Token expiry, seconds since the Unix epoch. `None` never expires.
+    expires_at: Option<u64>,
 }
 
 impl Grant {
@@ -35,7 +41,17 @@ impl Grant {
         Self {
             subject: None,
             patterns: None,
+            expires_at: None,
         }
+    }
+
+    /// Time left until the token expires; `None` if it never does.
+    pub(crate) fn expires_in(&self) -> Option<Duration> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since_epoch| since_epoch.as_secs());
+        self.expires_at
+            .map(|at| Duration::from_secs(at.saturating_sub(now)))
     }
 
     pub(crate) fn allows(&self, channel: &str) -> bool {
@@ -68,10 +84,16 @@ impl Authorizer {
     pub(crate) fn new(secret: Option<&str>) -> Self {
         match secret {
             None => Self::Open,
-            Some(secret) => Self::Jwt {
-                key: DecodingKey::from_secret(secret.as_bytes()),
-                validation: Box::new(Validation::new(Algorithm::HS256)),
-            },
+            Some(secret) => {
+                let mut validation = Validation::new(Algorithm::HS256);
+                // A connection is closed the moment its token expires, so an
+                // expired token must not be accepted on connect either.
+                validation.leeway = 0;
+                Self::Jwt {
+                    key: DecodingKey::from_secret(secret.as_bytes()),
+                    validation: Box::new(validation),
+                }
+            }
         }
     }
 
@@ -84,6 +106,7 @@ impl Authorizer {
                 Ok(Grant {
                     subject: claims.sub,
                     patterns: claims.channels,
+                    expires_at: Some(claims.exp),
                 })
             }
         }
@@ -127,6 +150,7 @@ mod tests {
         let limited = Grant {
             subject: None,
             patterns: Some(vec!["a".into()]),
+            expires_at: None,
         };
         assert!(limited.allows("a"));
         assert!(!limited.allows("b"));

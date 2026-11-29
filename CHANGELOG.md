@@ -19,6 +19,7 @@ First release.
 - Bounded per-connection send queues with a `drop` or `disconnect` policy for
   slow consumers.
 - HS256 JWT connection tokens with per-channel grants; API key for publishing.
+  A connection is closed when its token expires.
 - Prometheus metrics at `/metrics` and a health check at `/healthz`.
 - Graceful shutdown on SIGINT and SIGTERM.
 - `fanout-bench` load generator.

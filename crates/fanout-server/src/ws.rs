@@ -63,6 +63,8 @@ enum End {
     TimedOut,
     /// The hub evicted this connection as a slow consumer.
     SlowConsumer,
+    /// The connection's token reached its expiry time.
+    TokenExpired,
     /// The server is shutting down.
     Shutdown,
 }
@@ -76,6 +78,7 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>, grant: Grant) {
 
     let close = match end {
         End::SlowConsumer => Some((CLOSE_POLICY_VIOLATION, "slow consumer")),
+        End::TokenExpired => Some((CLOSE_POLICY_VIOLATION, "token expired")),
         End::Shutdown => Some((CLOSE_GOING_AWAY, "server shutting down")),
         End::PeerGone | End::TimedOut => None,
     };
@@ -101,6 +104,16 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
     let mut shutdown = state.shutdown.clone();
     let kick = session.kick.clone();
     let mut alive = true;
+
+    // A connection must not outlive the token that authorized it.
+    let token_ttl = session.grant.expires_in();
+    let token_expired = async move {
+        match token_ttl {
+            Some(ttl) => tokio::time::sleep(ttl).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(token_expired);
 
     let hello = encode(&ServerMsg::Hello {
         sid: session.conn.get(),
@@ -141,6 +154,7 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
                 }
             }
             _ = kick.notified() => return End::SlowConsumer,
+            () = &mut token_expired => return End::TokenExpired,
             _ = ping.tick() => {
                 if !alive {
                     return End::TimedOut;

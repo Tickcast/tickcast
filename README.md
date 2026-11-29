@@ -72,7 +72,8 @@ fanout --jwt-secret "$JWT_SECRET" --api-key "$API_KEY"
 - Clients connect with `ws://host/v1/ws?token=<JWT>` (or an
   `Authorization: Bearer` header). Tokens are HS256, must carry `exp`, and may
   carry `channels`, a list of allowed channel names or prefixes such as
-  `"match:*"`. Without `channels`, the token grants every channel.
+  `"match:*"`. Without `channels`, the token grants every channel. A
+  connection is closed when its token expires.
 - Publishers send `Authorization: Bearer <API key>`.
 - Terminate TLS in front of Fanout (nginx, Caddy, a cloud load balancer).
 - `/metrics` is unauthenticated; keep it on a private network.

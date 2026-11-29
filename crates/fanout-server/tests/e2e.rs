@@ -177,6 +177,28 @@ async fn connection_requires_a_valid_token() {
 }
 
 #[tokio::test]
+async fn connection_is_closed_when_its_token_expires() {
+    let server = start(&["--jwt-secret", SECRET, "--api-key", API_KEY]).await;
+    let mut client = connect(server.addr, Some(&token(None, 2))).await;
+    assert_eq!(next_frame(&mut client).await.op, "hello");
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.next().await {
+                Some(Ok(Message::Close(frame))) => break frame,
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break None,
+            }
+        }
+    })
+    .await
+    .expect("server closes the connection");
+    let frame = closed.expect("close frame carries a reason");
+    assert_eq!(u16::from(frame.code), 1008);
+    assert_eq!(frame.reason.as_str(), "token expired");
+}
+
+#[tokio::test]
 async fn token_limits_which_channels_can_be_subscribed() {
     let server = start(&["--jwt-secret", SECRET, "--api-key", API_KEY]).await;
     let mut client = connect(server.addr, Some(&token(Some(&["match:*"]), 3600))).await;
