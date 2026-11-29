@@ -1,14 +1,14 @@
 ---
 paths:
-  - "crates/fanout-protocol/**"
-  - "crates/fanout-server/src/http.rs"
-  - "crates/fanout-server/src/ws.rs"
+  - "crates/tickcast-protocol/**"
+  - "crates/tickcast-server/src/http.rs"
+  - "crates/tickcast-server/src/ws.rs"
   - "docs/protocol.md"
 ---
 
 # Protocol and API conventions
 
-- `fanout-protocol` is the source of truth; `docs/protocol.md` mirrors it.
+- `tickcast-protocol` is the source of truth; `docs/protocol.md` mirrors it.
   Change both, plus `CHANGELOG.md`, in one commit.
 - WebSocket frames are JSON objects tagged by `op`. Names are short
   `snake_case`: `sub`, `sub_ok`, `msg`, `err`. Field names stay short
@@ -24,5 +24,5 @@ paths:
 - HTTP routes are versioned under `/v1/`. Errors are `{"error": "..."}` with
   an accurate status code. `/healthz` and `/metrics` are unversioned.
 - Every limit a client can hit is a named config flag with an environment
-  variable (`FANOUT_*`) and a row in the README table.
-- Metric names start with `fanout_`; counters end in `_total`.
+  variable (`TICKCAST_*`) and a row in the README table.
+- Metric names start with `tickcast_`; counters end in `_total`.

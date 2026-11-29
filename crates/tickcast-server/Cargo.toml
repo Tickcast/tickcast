@@ -1,6 +1,6 @@
 [package]
-name = "fanout-server"
-description = "Fanout: a self-hosted realtime WebSocket fan-out gateway in a single binary"
+name = "tickcast-server"
+description = "Tickcast: a self-hosted realtime WebSocket fan-out gateway in a single binary"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "fanout"
+name = "tickcast"
 path = "src/main.rs"
 
 [features]
@@ -17,8 +17,8 @@ default = ["redis"]
 redis = ["dep:redis"]
 
 [dependencies]
-fanout-core.workspace = true
-fanout-protocol.workspace = true
+tickcast-core.workspace = true
+tickcast-protocol.workspace = true
 
 anyhow.workspace = true
 axum.workspace = true

@@ -1,4 +1,4 @@
-//! Wire protocol of the Fanout realtime gateway (version 1).
+//! Wire protocol of the Tickcast realtime gateway (version 1).
 //!
 //! Every WebSocket text frame is one JSON object with an `op` field. The
 //! human-readable specification lives in `docs/protocol.md`; this crate is

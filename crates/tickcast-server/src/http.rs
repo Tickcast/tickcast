@@ -62,7 +62,7 @@ enum ApiError {
     #[error("payload is larger than {0} bytes")]
     PayloadTooLarge(usize),
     #[error(transparent)]
-    Channel(#[from] fanout_protocol::ChannelError),
+    Channel(#[from] tickcast_protocol::ChannelError),
 }
 
 #[derive(Serialize)]
@@ -114,43 +114,43 @@ async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let connections = state.connections.load(Ordering::Relaxed);
     let series: [(&str, &str, &str, u64); 7] = [
         (
-            "fanout_connections",
+            "tickcast_connections",
             "gauge",
             "Open WebSocket connections.",
             connections,
         ),
         (
-            "fanout_channels",
+            "tickcast_channels",
             "gauge",
             "Channels held in memory.",
             stats.channels,
         ),
         (
-            "fanout_subscriptions",
+            "tickcast_subscriptions",
             "gauge",
             "Active subscriptions.",
             stats.subscriptions,
         ),
         (
-            "fanout_messages_published_total",
+            "tickcast_messages_published_total",
             "counter",
             "Messages accepted for publishing.",
             stats.published,
         ),
         (
-            "fanout_messages_delivered_total",
+            "tickcast_messages_delivered_total",
             "counter",
             "Frames queued to subscribers.",
             stats.delivered,
         ),
         (
-            "fanout_messages_dropped_total",
+            "tickcast_messages_dropped_total",
             "counter",
             "Frames dropped for slow subscribers.",
             stats.dropped,
         ),
         (
-            "fanout_slow_consumers_disconnected_total",
+            "tickcast_slow_consumers_disconnected_total",
             "counter",
             "Subscribers disconnected for being slow.",
             stats.kicked,

@@ -25,12 +25,12 @@ cargo test --workspace
 ## Ground rules
 
 - `unsafe` is forbidden across the workspace.
-- New behaviour comes with a test. Hub logic is unit-tested in `fanout-core`;
+- New behaviour comes with a test. Hub logic is unit-tested in `tickcast-core`;
   anything a client can observe gets an end-to-end test in
-  `crates/fanout-server/tests/e2e.rs`.
-- A protocol change updates `fanout-protocol`, `docs/protocol.md` and
+  `crates/tickcast-server/tests/e2e.rs`.
+- A protocol change updates `tickcast-protocol`, `docs/protocol.md` and
   `CHANGELOG.md` in the same pull request.
-- Performance claims come with the `fanout-bench` command that reproduces them.
+- Performance claims come with the `tickcast-bench` command that reproduces them.
 
 ## Commits
 

@@ -3,64 +3,64 @@
 use std::net::SocketAddr;
 
 use clap::{Parser, ValueEnum};
-use fanout_core::{HubConfig, SlowConsumerPolicy};
+use tickcast_core::{HubConfig, SlowConsumerPolicy};
 
 /// Self-hosted realtime WebSocket fan-out gateway.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "fanout", version, about)]
+#[command(name = "tickcast", version, about)]
 pub struct Config {
     /// Address to listen on.
-    #[arg(long, env = "FANOUT_LISTEN", default_value = "0.0.0.0:8080")]
+    #[arg(long, env = "TICKCAST_LISTEN", default_value = "0.0.0.0:8080")]
     pub listen: SocketAddr,
 
     /// HS256 secret used to verify client connection tokens.
-    #[arg(long, env = "FANOUT_JWT_SECRET", hide_env_values = true)]
+    #[arg(long, env = "TICKCAST_JWT_SECRET", hide_env_values = true)]
     pub jwt_secret: Option<String>,
 
     /// Bearer key required by the HTTP publish API.
-    #[arg(long, env = "FANOUT_API_KEY", hide_env_values = true)]
+    #[arg(long, env = "TICKCAST_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
 
     /// Development mode: start even if the JWT secret or API key is missing.
     /// Whatever is missing is left unauthenticated.
-    #[arg(long, env = "FANOUT_DEV")]
+    #[arg(long, env = "TICKCAST_DEV")]
     pub dev: bool,
 
     /// Redis URL to ingest messages from, for example redis://127.0.0.1:6379.
-    #[arg(long, env = "FANOUT_REDIS_URL", hide_env_values = true)]
+    #[arg(long, env = "TICKCAST_REDIS_URL", hide_env_values = true)]
     pub redis_url: Option<String>,
 
     /// Redis channels with this prefix are forwarded; the prefix is stripped.
-    #[arg(long, env = "FANOUT_REDIS_PREFIX", default_value = "fanout:")]
+    #[arg(long, env = "TICKCAST_REDIS_PREFIX", default_value = "tickcast:")]
     pub redis_prefix: String,
 
     /// Outbound frames buffered per connection before it counts as slow.
-    #[arg(long, env = "FANOUT_SEND_QUEUE", default_value_t = 256)]
+    #[arg(long, env = "TICKCAST_SEND_QUEUE", default_value_t = 256)]
     pub send_queue: usize,
 
     /// What happens to a connection whose send queue is full.
-    #[arg(long, env = "FANOUT_SLOW_CONSUMER", value_enum, default_value_t = SlowConsumer::Drop)]
+    #[arg(long, env = "TICKCAST_SLOW_CONSUMER", value_enum, default_value_t = SlowConsumer::Drop)]
     pub slow_consumer: SlowConsumer,
 
     /// Do not keep the last message of each channel for new subscribers.
-    #[arg(long, env = "FANOUT_NO_RETAIN")]
+    #[arg(long, env = "TICKCAST_NO_RETAIN")]
     pub no_retain: bool,
 
     /// Maximum subscriptions per connection.
-    #[arg(long, env = "FANOUT_MAX_SUBSCRIPTIONS", default_value_t = 100)]
+    #[arg(long, env = "TICKCAST_MAX_SUBSCRIPTIONS", default_value_t = 100)]
     pub max_subscriptions: usize,
 
     /// Maximum channels held in memory.
-    #[arg(long, env = "FANOUT_MAX_CHANNELS", default_value_t = 1_000_000)]
+    #[arg(long, env = "TICKCAST_MAX_CHANNELS", default_value_t = 1_000_000)]
     pub max_channels: usize,
 
     /// Maximum size of a published payload, in bytes.
-    #[arg(long, env = "FANOUT_MAX_PAYLOAD_BYTES", default_value_t = 65_536)]
+    #[arg(long, env = "TICKCAST_MAX_PAYLOAD_BYTES", default_value_t = 65_536)]
     pub max_payload_bytes: usize,
 
     /// Seconds between server pings. A connection that stays silent for two
     /// intervals is closed.
-    #[arg(long, env = "FANOUT_PING_INTERVAL_SECS", default_value_t = 25)]
+    #[arg(long, env = "TICKCAST_PING_INTERVAL_SECS", default_value_t = 25)]
     pub ping_interval_secs: u64,
 }
 
@@ -79,11 +79,11 @@ impl Config {
         if !self.dev {
             anyhow::ensure!(
                 self.jwt_secret.is_some(),
-                "--jwt-secret (FANOUT_JWT_SECRET) is required; pass --dev to allow anonymous clients"
+                "--jwt-secret (TICKCAST_JWT_SECRET) is required; pass --dev to allow anonymous clients"
             );
             anyhow::ensure!(
                 self.api_key.is_some(),
-                "--api-key (FANOUT_API_KEY) is required; pass --dev to leave publishing open"
+                "--api-key (TICKCAST_API_KEY) is required; pass --dev to leave publishing open"
             );
         }
         anyhow::ensure!(self.send_queue > 0, "--send-queue must be at least 1");

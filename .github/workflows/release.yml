@@ -37,18 +37,18 @@ jobs:
         shell: bash
         run: |
           version=$(cargo metadata --no-deps --format-version 1 \
-            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "fanout-server"))')
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "tickcast-server"))')
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "tag $GITHUB_REF_NAME does not match Cargo version $version" >&2
             exit 1
           fi
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p fanout-server -p fanout-bench
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p tickcast-server -p tickcast-bench
       - name: Package
         shell: bash
         run: |
-          name="fanout-$GITHUB_REF_NAME-${{ matrix.target }}"
+          name="tickcast-$GITHUB_REF_NAME-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/fanout" "target/${{ matrix.target }}/release/fanout-bench" "$name/"
+          cp "target/${{ matrix.target }}/release/tickcast" "target/${{ matrix.target }}/release/tickcast-bench" "$name/"
           cp README.md LICENSE CHANGELOG.md "$name/"
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -56,8 +56,8 @@ jobs:
         with:
           name: ${{ matrix.target }}
           path: |
-            fanout-*.tar.gz
-            fanout-*.tar.gz.sha256
+            tickcast-*.tar.gz
+            tickcast-*.tar.gz.sha256
 
   publish:
     name: publish GitHub release

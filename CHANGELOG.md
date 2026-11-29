@@ -6,9 +6,32 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+### Changed
+
+- **Breaking:** the project is renamed from Fanout to Tickcast. The binaries
+  are now `tickcast` and `tickcast-bench`, environment variables start with
+  `TICKCAST_`, metrics start with `tickcast_`, and the default Redis prefix
+  is `tickcast:`. The wire protocol is unchanged.
+- `tickcast-bench` uses `bench-<n>` channel names (`--channel-prefix`) and a
+  4 KB read buffer per connection, which cuts its own memory use sharply.
+
+### Added
+
+- `tickcast-bench --protocol centrifugo|pusher` runs the same load against
+  Centrifugo and Pusher-protocol servers for like-for-like comparisons.
+- `tickcast-bench --ramp-timeout` stops a run whose connections never finish
+  opening.
+
+### Fixed
+
+- `tickcast-bench` no longer counts a retained message replayed on subscribe
+  as a slow delivery.
+
 ## [0.1.0] - 2026-11-29
 
-First release.
+First release, published under the name Fanout.
 
 ### Added
 
@@ -22,7 +45,8 @@ First release.
   A connection is closed when its token expires.
 - Prometheus metrics at `/metrics` and a health check at `/healthz`.
 - Graceful shutdown on SIGINT and SIGTERM.
-- `fanout-bench` load generator.
+- `tickcast-bench` load generator.
 
-[Unreleased]: https://github.com/ivankupach/fanout/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/ivankupach/fanout/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Tickcast/tickcast/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Tickcast/tickcast/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Tickcast/tickcast/releases/tag/v0.1.0

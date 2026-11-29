@@ -3,9 +3,9 @@
 use std::sync::atomic::AtomicU64;
 
 use axum::extract::ws::Utf8Bytes;
-use fanout_core::{Hub, PublishOutcome};
-use fanout_protocol::{validate_channel, ChannelError, ServerMsg};
 use serde_json::value::RawValue;
+use tickcast_core::{Hub, PublishOutcome};
+use tickcast_protocol::{validate_channel, ChannelError, ServerMsg};
 use tokio::sync::watch;
 
 use crate::auth::Authorizer;

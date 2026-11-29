@@ -1,4 +1,4 @@
-//! Fanout server: a self-hosted realtime WebSocket fan-out gateway.
+//! Tickcast server: a self-hosted realtime WebSocket fan-out gateway.
 //!
 //! The binary in `main.rs` is a thin wrapper around [`Server`]; the library
 //! form exists so the server can be embedded and tested in-process.
@@ -22,7 +22,7 @@ use tokio::sync::watch;
 pub use config::Config;
 pub use state::AppState;
 
-/// A bound, not yet serving, Fanout server.
+/// A bound, not yet serving, Tickcast server.
 pub struct Server {
     listener: TcpListener,
     state: Arc<AppState>,
@@ -81,7 +81,7 @@ impl Server {
             None => {}
         }
 
-        tracing::info!(addr = %listener.local_addr()?, "fanout listening");
+        tracing::info!(addr = %listener.local_addr()?, "tickcast listening");
         let listener = listener.tap_io(|tcp| {
             // Small realtime frames should not wait for Nagle's algorithm.
             let _ = tcp.set_nodelay(true);

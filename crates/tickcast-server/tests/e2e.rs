@@ -5,11 +5,11 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use fanout_protocol::{ErrorCode, ServerFrame};
-use fanout_server::{Config, Server};
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::{encode, EncodingKey, Header};
 use serde_json::json;
+use tickcast_protocol::{ErrorCode, ServerFrame};
+use tickcast_server::{Config, Server};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
@@ -27,7 +27,7 @@ struct TestServer {
 }
 
 async fn start(args: &[&str]) -> TestServer {
-    let mut argv = vec!["fanout", "--listen", "127.0.0.1:0"];
+    let mut argv = vec!["tickcast", "--listen", "127.0.0.1:0"];
     argv.extend_from_slice(args);
     let server = Server::bind(Config::parse_from(argv))
         .await
@@ -283,12 +283,12 @@ async fn metrics_and_health_endpoints_respond() {
         .text()
         .await
         .expect("body");
-    assert!(metrics.contains("fanout_connections 0"));
-    assert!(metrics.contains("# TYPE fanout_messages_published_total counter"));
+    assert!(metrics.contains("tickcast_connections 0"));
+    assert!(metrics.contains("# TYPE tickcast_messages_published_total counter"));
 }
 
 #[tokio::test]
 async fn refuses_to_start_without_secrets_unless_dev() {
-    let config = Config::parse_from(["fanout", "--listen", "127.0.0.1:0"]);
+    let config = Config::parse_from(["tickcast", "--listen", "127.0.0.1:0"]);
     assert!(Server::bind(config).await.is_err());
 }

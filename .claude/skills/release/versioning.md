@@ -1,6 +1,6 @@
 # Choosing the version
 
-Fanout follows Semantic Versioning. Before 1.0 the rules are:
+Tickcast follows Semantic Versioning. Before 1.0 the rules are:
 
 | Change | Bump |
 |---|---|

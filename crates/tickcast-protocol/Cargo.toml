@@ -1,6 +1,6 @@
 [package]
-name = "fanout-protocol"
-description = "Wire protocol types for the Fanout realtime gateway"
+name = "tickcast-protocol"
+description = "Wire protocol types for the Tickcast realtime gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

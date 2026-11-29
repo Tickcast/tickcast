@@ -1,6 +1,6 @@
-# Fanout protocol, version 1
+# Tickcast protocol, version 1
 
-The code-level source of truth is the `fanout-protocol` crate. This document
+The code-level source of truth is the `tickcast-protocol` crate. This document
 describes the same thing for people writing clients in other languages.
 
 ## Transport

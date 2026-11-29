@@ -1,8 +1,8 @@
-//! Optional ingest path: forward Redis pub/sub messages to Fanout channels.
+//! Optional ingest path: forward Redis pub/sub messages to Tickcast channels.
 //!
-//! A backend that already publishes to Redis needs no code change: Fanout
+//! A backend that already publishes to Redis needs no code change: Tickcast
 //! pattern-subscribes to `<prefix>*` and treats the rest of the Redis channel
-//! name as the Fanout channel.
+//! name as the Tickcast channel.
 
 use std::sync::Arc;
 use std::time::Duration;

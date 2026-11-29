@@ -1,6 +1,6 @@
 [package]
-name = "fanout-core"
-description = "Transport-agnostic pub/sub hub behind the Fanout realtime gateway"
+name = "tickcast-core"
+description = "Transport-agnostic pub/sub hub behind the Tickcast realtime gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

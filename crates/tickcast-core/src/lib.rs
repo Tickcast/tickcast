@@ -1,4 +1,4 @@
-//! Transport-agnostic pub/sub hub behind the Fanout realtime gateway.
+//! Transport-agnostic pub/sub hub behind the Tickcast realtime gateway.
 //!
 //! The hub knows nothing about WebSockets, JSON or authentication. It maps
 //! channel names to subscribers and pushes an already-encoded frame of type

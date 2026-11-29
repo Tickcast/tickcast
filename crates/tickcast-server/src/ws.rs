@@ -11,10 +11,10 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use fanout_core::{ConnId, HubError, Subscriber};
-use fanout_protocol::{validate_channel, ClientMsg, ErrorCode, ServerMsg};
 use futures_util::SinkExt;
 use serde::Deserialize;
+use tickcast_core::{ConnId, HubError, Subscriber};
+use tickcast_protocol::{validate_channel, ClientMsg, ErrorCode, ServerMsg};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 

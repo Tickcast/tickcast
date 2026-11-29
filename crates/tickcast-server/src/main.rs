@@ -1,7 +1,7 @@
-//! The `fanout` binary.
+//! The `tickcast` binary.
 
 use clap::Parser;
-use fanout_server::{Config, Server};
+use tickcast_server::{Config, Server};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]

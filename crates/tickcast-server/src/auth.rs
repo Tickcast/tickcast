@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 
-/// Claims Fanout reads from a connection token.
+/// Claims Tickcast reads from a connection token.
 #[derive(Debug, Deserialize)]
 struct Claims {
     /// Expiry, seconds since the Unix epoch. Checked by the JWT library on

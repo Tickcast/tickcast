@@ -1,9 +1,9 @@
 ---
 name: release
-description: Cut a Fanout release - bump the version, finalize the changelog, tag, and let CI publish binaries to GitHub Releases. Use when asked to release, publish, tag or ship a new version.
+description: Cut a Tickcast release - bump the version, finalize the changelog, tag, and let CI publish binaries to GitHub Releases. Use when asked to release, publish, tag or ship a new version.
 ---
 
-# Releasing Fanout
+# Releasing Tickcast
 
 A release is a `vX.Y.Z` git tag. Pushing the tag runs
 `.github/workflows/release.yml`, which builds the binaries and creates the
@@ -18,7 +18,7 @@ number with the user before step 6.
 2. **Start clean**: on `main`, up to date, `git status` empty, CI green on
    the latest commit (`gh run list --branch main --limit 1`).
 3. **Bump** `version` under `[workspace.package]` in the root `Cargo.toml`
-   and the two `fanout-*` versions under `[workspace.dependencies]`.
+   and the two `tickcast-*` versions under `[workspace.dependencies]`.
    Run `cargo check --workspace` so `Cargo.lock` follows.
 4. **Changelog**: rename "Unreleased" content into `## [X.Y.Z] - YYYY-MM-DD`,
    leave an empty "Unreleased" above it, and update the compare links at the

@@ -1,5 +1,5 @@
 ---
-description: Review the current changes against Fanout's rules before committing
+description: Review the current changes against Tickcast's rules before committing
 ---
 
 Review the uncommitted changes (or `$ARGUMENTS` if a ref or path is given).

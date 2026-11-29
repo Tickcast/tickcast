@@ -1,6 +1,6 @@
 [package]
-name = "fanout-bench"
-description = "Load generator for the Fanout realtime gateway"
+name = "tickcast-bench"
+description = "Load generator for the Tickcast realtime gateway"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,14 +9,15 @@ authors.workspace = true
 publish = false
 
 [dependencies]
-fanout-protocol.workspace = true
-
 anyhow.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+hmac.workspace = true
+md-5.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 

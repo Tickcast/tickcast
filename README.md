@@ -1,20 +1,20 @@
-# Fanout
+# Tickcast
 
 A self-hosted realtime WebSocket gateway in a single binary. Your backend
-publishes an event once; Fanout delivers it to every subscribed client.
+publishes an event once; Tickcast delivers it to every subscribed client.
 
 It is built for feeds where one update goes to a very large audience: live
 odds, sports scores, market data, dashboards. It is written in Rust, has no
 garbage collector pauses and needs no other service to run on one node.
 
-> **Status: early (v0.1).** The protocol may still change before 1.0. The name
-> is a working title.
+> **Status: early (v0.2).** The protocol may still change before 1.0.
+> Until v0.1.0 the project was called Fanout.
 
 ## Why
 
 Hosted realtime services bill per connection, so the invoice grows with your
 audience. A Node.js fleet is cheap to start and expensive to keep alive under
-load. Fanout is the third option: run one small binary on your own machines
+load. Tickcast is the third option: run one small binary on your own machines
 and keep the data inside your network.
 
 ## Features
@@ -39,7 +39,7 @@ and keep the data inside your network.
 cargo build --release
 
 # Development mode: no authentication. Never use --dev in production.
-./target/release/fanout --dev
+./target/release/tickcast --dev
 ```
 
 Subscribe (any WebSocket client; this uses [websocat](https://github.com/vi/websocat)):
@@ -66,7 +66,7 @@ The subscriber receives:
 ### Production
 
 ```sh
-fanout --jwt-secret "$JWT_SECRET" --api-key "$API_KEY"
+tickcast --jwt-secret "$JWT_SECRET" --api-key "$API_KEY"
 ```
 
 - Clients connect with `ws://host/v1/ws?token=<JWT>` (or an
@@ -75,38 +75,38 @@ fanout --jwt-secret "$JWT_SECRET" --api-key "$API_KEY"
   `"match:*"`. Without `channels`, the token grants every channel. A
   connection is closed when its token expires.
 - Publishers send `Authorization: Bearer <API key>`.
-- Terminate TLS in front of Fanout (nginx, Caddy, a cloud load balancer).
+- Terminate TLS in front of Tickcast (nginx, Caddy, a cloud load balancer).
 - `/metrics` is unauthenticated; keep it on a private network.
 
 ### Publishing through Redis
 
 ```sh
-fanout --jwt-secret ... --api-key ... --redis-url redis://127.0.0.1:6379
-redis-cli PUBLISH fanout:match:123 '{"home":1.85}'
+tickcast --jwt-secret ... --api-key ... --redis-url redis://127.0.0.1:6379
+redis-cli PUBLISH tickcast:match:123 '{"home":1.85}'
 ```
 
-Fanout pattern-subscribes to `fanout:*` (change it with `--redis-prefix`) and
+Tickcast pattern-subscribes to `tickcast:*` (change it with `--redis-prefix`) and
 strips the prefix to get the channel name.
 
 ## Configuration
 
-Every flag has an environment variable. `fanout --help` is the full reference.
+Every flag has an environment variable. `tickcast --help` is the full reference.
 
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
-| `--listen` | `FANOUT_LISTEN` | `0.0.0.0:8080` | Listen address |
-| `--jwt-secret` | `FANOUT_JWT_SECRET` | none | HS256 secret for connection tokens |
-| `--api-key` | `FANOUT_API_KEY` | none | Key for the publish API |
-| `--dev` | `FANOUT_DEV` | off | Allow starting without the two secrets |
-| `--redis-url` | `FANOUT_REDIS_URL` | none | Enable Redis ingest |
-| `--redis-prefix` | `FANOUT_REDIS_PREFIX` | `fanout:` | Redis channel prefix to forward |
-| `--send-queue` | `FANOUT_SEND_QUEUE` | `256` | Frames buffered per connection |
-| `--slow-consumer` | `FANOUT_SLOW_CONSUMER` | `drop` | `drop` or `disconnect` |
-| `--no-retain` | `FANOUT_NO_RETAIN` | off | Do not keep the last message per channel |
-| `--max-subscriptions` | `FANOUT_MAX_SUBSCRIPTIONS` | `100` | Per connection |
-| `--max-channels` | `FANOUT_MAX_CHANNELS` | `1000000` | Channels held in memory |
-| `--max-payload-bytes` | `FANOUT_MAX_PAYLOAD_BYTES` | `65536` | Largest published payload |
-| `--ping-interval-secs` | `FANOUT_PING_INTERVAL_SECS` | `25` | Keepalive period |
+| `--listen` | `TICKCAST_LISTEN` | `0.0.0.0:8080` | Listen address |
+| `--jwt-secret` | `TICKCAST_JWT_SECRET` | none | HS256 secret for connection tokens |
+| `--api-key` | `TICKCAST_API_KEY` | none | Key for the publish API |
+| `--dev` | `TICKCAST_DEV` | off | Allow starting without the two secrets |
+| `--redis-url` | `TICKCAST_REDIS_URL` | none | Enable Redis ingest |
+| `--redis-prefix` | `TICKCAST_REDIS_PREFIX` | `tickcast:` | Redis channel prefix to forward |
+| `--send-queue` | `TICKCAST_SEND_QUEUE` | `256` | Frames buffered per connection |
+| `--slow-consumer` | `TICKCAST_SLOW_CONSUMER` | `drop` | `drop` or `disconnect` |
+| `--no-retain` | `TICKCAST_NO_RETAIN` | off | Do not keep the last message per channel |
+| `--max-subscriptions` | `TICKCAST_MAX_SUBSCRIPTIONS` | `100` | Per connection |
+| `--max-channels` | `TICKCAST_MAX_CHANNELS` | `1000000` | Channels held in memory |
+| `--max-payload-bytes` | `TICKCAST_MAX_PAYLOAD_BYTES` | `65536` | Largest published payload |
+| `--ping-interval-secs` | `TICKCAST_PING_INTERVAL_SECS` | `25` | Keepalive period |
 
 ## Benchmarking
 
@@ -114,13 +114,13 @@ The repository ships its own load generator so anyone can reproduce numbers:
 
 ```sh
 cargo build --release
-./target/release/fanout --dev &
+./target/release/tickcast --dev &
 
 # Memory per connection: hold 20,000 idle subscribed connections.
-./target/release/fanout-bench -c 20000 --rate 0 --duration 30
+./target/release/tickcast-bench -c 20000 --rate 0 --duration 30
 
 # Fan-out: 10,000 subscribers on one channel, 20 messages per second.
-./target/release/fanout-bench -c 10000 --channels 1 --rate 20 --duration 10
+./target/release/tickcast-bench -c 10000 --channels 1 --rate 20 --duration 10
 ```
 
 Raise the open-file limit first (`ulimit -n 200000`).
@@ -140,10 +140,10 @@ machine and a comparison against other gateways, are on the roadmap.
 
 ```
 crates/
-  fanout-core      Pub/sub hub. No I/O, no JSON; generic over the frame type.
-  fanout-protocol  Wire protocol types, shared by server and clients.
-  fanout-server    The `fanout` binary: WebSocket, HTTP API, auth, Redis ingest.
-  fanout-bench     The `fanout-bench` load generator.
+  tickcast-core      Pub/sub hub. No I/O, no JSON; generic over the frame type.
+  tickcast-protocol  Wire protocol types, shared by server and clients.
+  tickcast-server    The `tickcast` binary: WebSocket, HTTP API, auth, Redis ingest.
+  tickcast-bench     The `tickcast-bench` load generator.
 docs/protocol.md   Protocol specification.
 ```
 
