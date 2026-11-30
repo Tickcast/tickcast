@@ -12,12 +12,19 @@ one channel has a huge audience, and predictable behaviour for slow clients.
 |---|---|
 | `crates/tickcast-core` | Pub/sub hub. No I/O, no JSON, generic over the frame type. |
 | `crates/tickcast-protocol` | Wire protocol types and channel-name rules. Shared with clients. |
-| `crates/tickcast-server` | The `tickcast` binary: axum WebSocket + HTTP API, JWT auth, Redis ingest. |
+| `crates/tickcast-server` | The `tickcast` binary: axum WebSocket + HTTP API, JWT auth, Redis ingest, Pusher compatibility. |
 | `crates/tickcast-bench` | The `tickcast-bench` load generator. |
 
 Dependency direction: `server → core`, `server → protocol`. `bench` is
 standalone: it speaks several wire protocols so it can load other gateways too.
 `core` and `protocol` never depend on each other or on a web framework.
+
+Inside the server, `ws.rs` is the connection loop and knows no wire format.
+The frames are in `native.rs` (Tickcast's protocol) and `pusher/` (the Pusher
+protocol and HTTP API), chosen per connection by `ws::Dialect`. A Pusher
+channel lives in the hub under a name no Tickcast channel can have
+(`pusher::App::hub_key`), so the two protocols never share a channel.
+`compat/pusher` runs Pusher's own JavaScript libraries against the binary.
 
 ## Commands
 
@@ -61,6 +68,8 @@ docker run --rm -v "$PWD":/work -v tickcast-cargo:/usr/local/cargo/registry \
   with `-Zprint-type-sizes` on nightly before adding state to them.
 - A change a client can observe is a protocol change: update
   `tickcast-protocol`, `docs/protocol.md`, `CHANGELOG.md` and an e2e test together.
+  For the Pusher side that is `docs/pusher.md`, `tests/pusher.rs` and, when
+  Pusher's libraries would notice, `compat/pusher`.
 - No `unsafe` (forbidden by lint), no `unwrap()` outside tests.
 - Do not put a performance number in the README without the `tickcast-bench`
   command and hardware that produced it.

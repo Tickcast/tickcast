@@ -27,6 +27,32 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_DEV")]
     pub dev: bool,
 
+    /// Application id for Pusher-compatible clients. Setting it, the key and
+    /// the secret turns on the Pusher protocol and HTTP API.
+    #[arg(long, env = "TICKCAST_PUSHER_APP_ID")]
+    pub pusher_app_id: Option<String>,
+
+    /// Application key Pusher-compatible clients connect with. It is public.
+    #[arg(long, env = "TICKCAST_PUSHER_APP_KEY")]
+    pub pusher_app_key: Option<String>,
+
+    /// Application secret that signs Pusher API requests and private
+    /// channel subscriptions.
+    #[arg(long, env = "TICKCAST_PUSHER_APP_SECRET", hide_env_values = true)]
+    pub pusher_app_secret: Option<String>,
+
+    /// Most Pusher clients connected at once. They need no token, so this
+    /// keeps them from taking every place under --max-connections. 0 means
+    /// no limit of their own.
+    #[arg(long, env = "TICKCAST_PUSHER_MAX_CONNECTIONS", default_value_t = 0)]
+    pub pusher_max_connections: u64,
+
+    /// A Pusher subscription creates no new channel once the server holds
+    /// this many channels of any kind. Kept below --max-channels, it leaves
+    /// room for Tickcast's own channels whatever Pusher clients subscribe to.
+    #[arg(long, env = "TICKCAST_PUSHER_MAX_CHANNELS", default_value_t = 500_000)]
+    pub pusher_max_channels: usize,
+
     /// Redis URL to ingest messages from, for example redis://127.0.0.1:6379.
     #[arg(long, env = "TICKCAST_REDIS_URL", hide_env_values = true)]
     pub redis_url: Option<String>,
@@ -126,6 +152,20 @@ impl Config {
         anyhow::ensure!(
             self.api_key.as_deref() != Some(""),
             "--api-key (TICKCAST_API_KEY) must not be empty"
+        );
+        let pusher = [
+            &self.pusher_app_id,
+            &self.pusher_app_key,
+            &self.pusher_app_secret,
+        ];
+        anyhow::ensure!(
+            pusher.iter().all(|setting| setting.is_some())
+                || pusher.iter().all(|setting| setting.is_none()),
+            "--pusher-app-id, --pusher-app-key and --pusher-app-secret go together"
+        );
+        anyhow::ensure!(
+            pusher.iter().all(|setting| setting.as_deref() != Some("")),
+            "the --pusher-app-* settings must not be empty"
         );
         anyhow::ensure!(
             self.channel_buffer > 0,

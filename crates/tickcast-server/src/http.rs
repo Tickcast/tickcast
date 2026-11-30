@@ -16,18 +16,29 @@ use serde_json::value::RawValue;
 
 use crate::auth::api_key_matches;
 use crate::state::AppState;
-use crate::ws;
+use crate::{native, pusher};
 
 /// Room for the JSON envelope around a maximum-size payload.
 const ENVELOPE_OVERHEAD_BYTES: usize = 1024;
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {
     let body_limit = state.config.max_payload_bytes + ENVELOPE_OVERHEAD_BYTES;
-    Router::new()
-        .route("/v1/ws", get(ws::upgrade))
+    let mut router = Router::new()
+        .route("/v1/ws", get(native::upgrade))
         .route("/v1/publish", post(publish))
         .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics))
+        .route("/metrics", get(metrics));
+    if state.pusher.is_some() {
+        // The paths Pusher's client and server libraries use.
+        router = router
+            .route("/app/{key}", get(pusher::socket::upgrade))
+            .route("/apps/{app_id}/events", post(pusher::api::events))
+            .route(
+                "/apps/{app_id}/batch_events",
+                post(pusher::api::batch_events),
+            );
+    }
+    router
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }

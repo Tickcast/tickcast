@@ -1,5 +1,9 @@
-//! WebSocket endpoint: one task per connection, multiplexing client frames,
+//! The connection loop: one task per WebSocket, multiplexing client frames,
 //! outbound fan-out, keepalive and shutdown.
+//!
+//! The loop is the same whichever protocol the client speaks. What differs,
+//! the frames, is in [`crate::native`] and [`crate::pusher`], chosen by the
+//! connection's [`Dialect`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -10,34 +14,28 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use futures_util::SinkExt;
-use serde::Deserialize;
 use tickcast_core::{ConnId, HubError, Lagged, Subscription};
-use tickcast_protocol::{validate_channel, ClientMsg, ErrorCode, ServerMsg};
 use tokio::sync::Notify;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 use crate::auth::Grant;
-use crate::http::bearer;
-use crate::state::{encode, AppState, Frame};
+use crate::state::{AppState, Frame, Published};
+use crate::{native, pusher};
 
-/// Protocol version announced in `hello`.
-const PROTOCOL_VERSION: u32 = 1;
 /// Client frames are tiny control messages; anything larger is abuse.
 const MAX_CLIENT_FRAME_BYTES: usize = 4096;
-/// Read buffer allocated for every connection. It is enough for a `sub` or
-/// `unsub` frame with a channel name of ordinary length; a larger frame
-/// grows it, to a little over `MAX_CLIENT_FRAME_BYTES` at most. At 4 KB it
-/// was close to half of an idle connection's memory.
+/// Read buffer allocated for every connection. It is enough for a subscribe
+/// frame with a channel name of ordinary length; a larger frame grows it, to
+/// a little over `MAX_CLIENT_FRAME_BYTES` at most. At 4 KB it was close to
+/// half of an idle connection's memory.
 const CLIENT_READ_BUFFER_BYTES: usize = 256;
 /// Outbound bytes buffered for a connection before they are written to its
 /// socket. A write that cannot empty the buffer is what the write timeout
 /// measures, one buffer at a time.
 const WRITE_BUFFER_BYTES: usize = 128 * 1024;
-/// Room for the `msg` envelope and frame header around a payload.
+/// Room for the message envelope and frame header around a payload.
 const FRAME_OVERHEAD_BYTES: usize = 1024;
 /// Frames taken from one channel before the connection's other channels,
 /// and then its socket, get their turn.
@@ -48,23 +46,43 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_GOING_AWAY: u16 = 1001;
 const CLOSE_POLICY_VIOLATION: u16 = 1008;
 
-#[derive(Deserialize)]
-pub(crate) struct WsQuery {
-    token: Option<String>,
+/// The protocol a connection speaks, with what that protocol keeps for it.
+pub(crate) enum Dialect {
+    /// Tickcast's own protocol; the grant comes from the connection token.
+    Native(Grant),
+    /// The Pusher Channels protocol.
+    Pusher(pusher::Client),
 }
 
-/// `GET /v1/ws`: authenticates the request and upgrades it to a WebSocket.
-pub(crate) async fn upgrade(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<WsQuery>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Response {
-    let token = query.token.as_deref().or_else(|| bearer(&headers));
-    let grant = match state.auth.authorize(token) {
-        Ok(grant) => grant,
-        Err(error) => return (StatusCode::UNAUTHORIZED, error.to_string()).into_response(),
-    };
+/// A connection that is refused right after the upgrade: it is told why in
+/// `frame`, then closed.
+pub(crate) struct Refusal {
+    pub(crate) frame: Frame,
+    pub(crate) because: Refused,
+}
+
+/// Why a connection was refused. One byte, because the reason travels inside
+/// [`End`], which is part of every connection task's size.
+#[derive(Clone, Copy)]
+pub(crate) enum Refused {
+    /// A Pusher client connected with a key this server does not have.
+    UnknownPusherApp,
+    /// `--pusher-max-connections` Pusher clients are connected already.
+    PusherOverCapacity,
+}
+
+impl Refused {
+    /// The WebSocket close code and reason for it.
+    fn close(self) -> (u16, &'static str) {
+        match self {
+            Self::UnknownPusherApp => (pusher::CLOSE_UNKNOWN_APP, "unknown application key"),
+            Self::PusherOverCapacity => (pusher::CLOSE_OVER_CAPACITY, "over capacity"),
+        }
+    }
+}
+
+/// Upgrades the request to a WebSocket served in `dialect`.
+pub(crate) fn upgrade(ws: WebSocketUpgrade, state: Arc<AppState>, dialect: Dialect) -> Response {
     // The library answers WebSocket pings by itself, into the write buffer.
     // Without a ceiling, a client that sends pings and reads nothing grows
     // that buffer without limit. A full buffer and one more frame is the most
@@ -77,7 +95,7 @@ pub(crate) async fn upgrade(
         .max_write_buffer_size(write_buffer_limit)
         .max_message_size(MAX_CLIENT_FRAME_BYTES)
         .max_frame_size(MAX_CLIENT_FRAME_BYTES)
-        .on_upgrade(move |socket| serve(socket, state, grant))
+        .on_upgrade(move |socket| serve(socket, state, dialect))
 }
 
 /// Why the connection loop ended.
@@ -94,6 +112,8 @@ enum End {
     TokenExpired,
     /// The server is shutting down.
     Shutdown,
+    /// The connection was refused; the client has been told why.
+    Refused(Refused),
 }
 
 /// Serves one connection until it ends.
@@ -104,12 +124,12 @@ enum End {
 fn serve(
     mut socket: WebSocket,
     state: Arc<AppState>,
-    grant: Grant,
+    dialect: Dialect,
 ) -> impl Future<Output = ()> + Send {
-    let mut session = Session::new(state.clone(), grant);
+    let mut session = Session::new(state.clone(), dialect);
     async move {
         state.connections.fetch_add(1, Ordering::Relaxed);
-        tracing::debug!(sid = session.conn.get(), subject = ?session.grant.subject, "connected");
+        tracing::debug!(sid = session.conn.get(), subject = ?session.subject(), "connected");
 
         let end = run(&mut socket, &mut session).await;
 
@@ -117,6 +137,7 @@ fn serve(
             End::SlowConsumer => Some((CLOSE_POLICY_VIOLATION, "slow consumer")),
             End::TokenExpired => Some((CLOSE_POLICY_VIOLATION, "token expired")),
             End::Shutdown => Some((CLOSE_GOING_AWAY, "server shutting down")),
+            End::Refused(because) => Some(because.close()),
             // Nothing more can be written to a peer that is gone or not reading.
             End::PeerGone | End::TimedOut | End::Stalled => None,
         };
@@ -153,7 +174,7 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
     // must not be able to keep its connection by blocking the writer.
     let mut shutdown = state.shutdown.clone();
     // A connection must not outlive the token that authorized it.
-    let token_ttl = session.grant.expires_in();
+    let token_ttl = session.token_ttl();
     let ended = async move {
         let token_expired = async {
             match token_ttl {
@@ -171,14 +192,13 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
     // Notified whenever one of this connection's channels has a new frame.
     let wake = session.wake.clone();
 
-    let hello = encode(&ServerMsg::Hello {
-        sid: session.conn.get(),
-        v: PROTOCOL_VERSION,
-        ping_interval_s: state.config.ping_interval_secs,
-    });
+    let (greeting, mut refused) = match session.greeting() {
+        Ok(frame) => (frame, None),
+        Err(refusal) => (refusal.frame, Some(refusal.because)),
+    };
     // One write call site for everything, the greeting included: each one
     // would add its own state to the memory every connection holds.
-    let mut outbound = vec![Message::Text(hello)];
+    let mut outbound = vec![Message::Text(greeting)];
     loop {
         if !outbound.is_empty() {
             let sent = write(socket, outbound.into_iter(), ended.as_mut(), write_timeout);
@@ -186,18 +206,16 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
                 return end;
             }
         }
+        if let Some(because) = refused.take() {
+            return End::Refused(because);
+        }
         outbound = tokio::select! {
             end = &mut ended => return end,
             incoming = socket.recv() => {
                 alive = true;
                 let replies = match incoming {
                     Some(Ok(Message::Text(text))) => session.handle(text.as_str()),
-                    Some(Ok(Message::Binary(_))) => vec![error_frame(
-                        ErrorCode::BadRequest,
-                        "binary frames are not supported",
-                        None,
-                        None,
-                    )],
+                    Some(Ok(Message::Binary(_))) => session.refuse_binary(),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => Vec::new(),
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return End::PeerGone,
                 };
@@ -274,37 +292,144 @@ where
     }
 }
 
-fn error_frame(code: ErrorCode, msg: &str, ch: Option<String>, id: Option<u64>) -> Frame {
-    encode(&ServerMsg::Err {
-        code,
-        msg: msg.to_owned(),
-        ch,
-        id,
-    })
+/// Why a connection could not be subscribed to a channel.
+pub(crate) enum JoinError {
+    /// The connection already has `--max-subscriptions` subscriptions.
+    TooManySubscriptions,
+    /// The server already holds `--max-channels` channels.
+    TooManyChannels,
 }
 
-/// Per-connection state: identity, permissions and current subscriptions.
-struct Session {
-    state: Arc<AppState>,
-    conn: ConnId,
-    grant: Grant,
+/// A subscription that is now in place.
+pub(crate) struct Joined {
+    /// Sequence number of the channel's latest message.
+    pub(crate) seq: u64,
+    /// The channel's retained last message. `None` if there is none, or if
+    /// the connection was subscribed already.
+    pub(crate) last: Option<Frame>,
+    /// Whether the connection was subscribed already.
+    pub(crate) already: bool,
+}
+
+/// Per-connection state: identity, protocol and current subscriptions.
+pub(crate) struct Session {
+    pub(crate) state: Arc<AppState>,
+    pub(crate) conn: ConnId,
+    pub(crate) dialect: Dialect,
     /// A list, not a map: a connection has few subscriptions, every one of
     /// them is visited whenever the connection is woken, and an empty list
     /// costs an idle connection nothing.
-    subscriptions: Vec<Subscription<Frame>>,
+    subscriptions: Vec<Subscription<Published>>,
     /// Shared by all the subscriptions: the hub notifies it after a publish
     /// to any of their channels.
     wake: Arc<Notify>,
 }
 
 impl Session {
-    fn new(state: Arc<AppState>, grant: Grant) -> Self {
+    fn new(state: Arc<AppState>, mut dialect: Dialect) -> Self {
+        let conn = state.hub.next_conn_id();
+        if let Dialect::Pusher(client) = &mut dialect {
+            pusher::socket::admit(&state, conn, client);
+        }
         Self {
-            conn: state.hub.next_conn_id(),
-            grant,
+            conn,
+            dialect,
             subscriptions: Vec::new(),
             wake: Arc::new(Notify::new()),
             state,
+        }
+    }
+
+    /// Who the connection's token says it is, for logs.
+    fn subject(&self) -> Option<&str> {
+        match &self.dialect {
+            Dialect::Native(grant) => grant.subject.as_deref(),
+            Dialect::Pusher(_) => None,
+        }
+    }
+
+    /// Time until the connection's token expires, if it has one that does.
+    fn token_ttl(&self) -> Option<Duration> {
+        match &self.dialect {
+            Dialect::Native(grant) => grant.expires_in(),
+            Dialect::Pusher(_) => None,
+        }
+    }
+
+    /// The first frame on the connection, or the refusal that ends it.
+    fn greeting(&self) -> Result<Frame, Refusal> {
+        match &self.dialect {
+            Dialect::Native(_) => Ok(native::hello(self)),
+            Dialect::Pusher(client) => pusher::socket::greeting(self, client),
+        }
+    }
+
+    /// Handles one client text frame and returns the frames to send back.
+    fn handle(&mut self, text: &str) -> Vec<Frame> {
+        match self.dialect {
+            Dialect::Native(_) => native::handle(self, text),
+            Dialect::Pusher(_) => pusher::socket::handle(self, text),
+        }
+    }
+
+    /// Answers a binary frame, which neither protocol uses.
+    fn refuse_binary(&self) -> Vec<Frame> {
+        match self.dialect {
+            Dialect::Native(_) => vec![native::binary_refused()],
+            Dialect::Pusher(_) => vec![pusher::socket::binary_refused()],
+        }
+    }
+
+    /// Subscribes the connection to the hub channel called `key`. Doing so
+    /// again changes nothing: frames still waiting for the connection arrive
+    /// as usual. A channel that does not exist yet is only created while the
+    /// server holds fewer than `max_channels`.
+    pub(crate) fn join(&mut self, key: &str, max_channels: usize) -> Result<Joined, JoinError> {
+        if let Some(existing) = self.position(key) {
+            return Ok(Joined {
+                seq: self.subscriptions[existing].head(),
+                last: None,
+                already: true,
+            });
+        }
+        if self.subscriptions.len() >= self.state.config.max_subscriptions {
+            return Err(JoinError::TooManySubscriptions);
+        }
+        let subscribing = self
+            .state
+            .hub
+            .subscribe_within(key, self.conn, &self.wake, max_channels);
+        let (subscription, subscribed) = match subscribing {
+            Ok(subscribed) => subscribed,
+            Err(HubError::ChannelLimit) => return Err(JoinError::TooManyChannels),
+            // Ruled out by the check above; nothing to change if not.
+            Err(HubError::AlreadySubscribed) => {
+                return Ok(Joined {
+                    seq: 0,
+                    last: None,
+                    already: true,
+                });
+            }
+        };
+        self.subscriptions.push(subscription);
+        // The subscription starts after `seq`, so the retained frame, which
+        // is `seq` itself, is for the caller to send first; everything later
+        // follows it through `collect`.
+        Ok(Joined {
+            seq: subscribed.seq,
+            last: subscribed
+                .last
+                .filter(|published| !self.is_excluded_from(published))
+                .map(|published| published.text),
+            already: false,
+        })
+    }
+
+    /// Ends the subscription to the hub channel called `key`, if there is one.
+    pub(crate) fn leave(&mut self, key: &str) {
+        if let Some(existing) = self.position(key) {
+            let subscription = self.subscriptions.swap_remove(existing);
+            self.state.hub.unsubscribe(subscription);
         }
     }
 
@@ -317,12 +442,17 @@ impl Session {
     fn collect(&mut self) -> Result<Vec<Message>, Lagged> {
         let mut batch = Vec::new();
         let mut more = false;
+        let me = self.excluded_as();
         for subscription in &mut self.subscriptions {
             more |= self
                 .state
                 .hub
-                .drain(subscription, FRAMES_PER_TURN, |frame| {
-                    batch.push(Message::Text(frame));
+                .drain(subscription, FRAMES_PER_TURN, |published| {
+                    // A publisher may ask that one connection, its own, does
+                    // not get the message back.
+                    if published.except.is_none() || published.except != me {
+                        batch.push(Message::Text(published.text));
+                    }
                 })?;
         }
         if more {
@@ -332,98 +462,36 @@ impl Session {
         Ok(batch)
     }
 
-    fn position(&self, channel: &str) -> Option<usize> {
+    fn position(&self, key: &str) -> Option<usize> {
         self.subscriptions
             .iter()
-            .position(|subscription| subscription.channel() == channel)
+            .position(|subscription| subscription.channel() == key)
     }
 
-    /// Handles one client text frame and returns the frames to send back.
-    fn handle(&mut self, text: &str) -> Vec<Frame> {
-        match serde_json::from_str::<ClientMsg>(text) {
-            Ok(ClientMsg::Sub { ch, id }) => self.subscribe(ch, id),
-            Ok(ClientMsg::Unsub { ch, id }) => self.unsubscribe(ch, id),
-            Ok(ClientMsg::Ping) => vec![encode(&ServerMsg::Pong)],
-            Err(_) => vec![error_frame(
-                ErrorCode::BadRequest,
-                "unrecognised frame",
-                None,
-                None,
-            )],
-        }
+    /// Whether the publisher of `published` asked that this connection does
+    /// not get it.
+    fn is_excluded_from(&self, published: &Published) -> bool {
+        published.except.is_some() && published.except == self.excluded_as()
     }
 
-    fn subscribe(&mut self, ch: String, id: Option<u64>) -> Vec<Frame> {
-        if let Err(error) = validate_channel(&ch) {
-            return vec![error_frame(
-                ErrorCode::InvalidChannel,
-                &error.to_string(),
-                Some(ch),
-                id,
-            )];
+    /// The number a publisher uses to keep a message from this connection,
+    /// if its protocol has such a thing.
+    fn excluded_as(&self) -> Option<u64> {
+        match &self.dialect {
+            Dialect::Native(_) => None,
+            Dialect::Pusher(client) => Some(client.socket),
         }
-        if !self.grant.allows(&ch) {
-            return vec![error_frame(
-                ErrorCode::Forbidden,
-                "token does not grant this channel",
-                Some(ch),
-                id,
-            )];
-        }
-        if let Some(existing) = self.position(&ch) {
-            // Subscribing again changes nothing; frames still waiting for
-            // this connection arrive after the reply as usual.
-            let seq = self.subscriptions[existing].head();
-            return vec![encode(&ServerMsg::SubOk { ch, seq, id })];
-        }
-        if self.subscriptions.len() >= self.state.config.max_subscriptions {
-            return vec![error_frame(
-                ErrorCode::LimitExceeded,
-                "too many subscriptions on this connection",
-                Some(ch),
-                id,
-            )];
-        }
-
-        let (subscription, subscribed) = match self.state.hub.subscribe(&ch, self.conn, &self.wake)
-        {
-            Ok(subscribed) => subscribed,
-            Err(HubError::ChannelLimit) => {
-                return vec![error_frame(
-                    ErrorCode::LimitExceeded,
-                    "server channel limit reached",
-                    Some(ch),
-                    id,
-                )];
-            }
-            // Ruled out by the check above; nothing to change if not.
-            Err(HubError::AlreadySubscribed) => return Vec::new(),
-        };
-        self.subscriptions.push(subscription);
-
-        // The subscription starts after `seq`, so the retained frame, which
-        // is `seq` itself, goes out here and everything later follows it.
-        let mut replies = vec![encode(&ServerMsg::SubOk {
-            ch,
-            seq: subscribed.seq,
-            id,
-        })];
-        replies.extend(subscribed.last);
-        replies
-    }
-
-    fn unsubscribe(&mut self, ch: String, id: Option<u64>) -> Vec<Frame> {
-        if let Some(existing) = self.position(&ch) {
-            let subscription = self.subscriptions.swap_remove(existing);
-            self.state.hub.unsubscribe(subscription);
-        }
-        vec![encode(&ServerMsg::UnsubOk { ch, id })]
     }
 
     /// Drops every subscription held by this connection.
     fn release(&mut self) {
         for subscription in self.subscriptions.drain(..) {
             self.state.hub.unsubscribe(subscription);
+        }
+        if let Dialect::Pusher(_) = self.dialect {
+            self.state
+                .pusher_connections
+                .fetch_sub(1, Ordering::Relaxed);
         }
     }
 }

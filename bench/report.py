@@ -36,7 +36,7 @@ def load(paths):
 
 def server_order(name):
     # The project's own server first, the rest by name.
-    return (name != "tickcast", name)
+    return (not name.startswith("tickcast"), name)
 
 
 def spread(values, digits=1, unit=""):

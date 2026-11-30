@@ -11,6 +11,8 @@ paths:
 - **Anything a client can observe** → an end-to-end test in
   `crates/tickcast-server/tests/e2e.rs`. Those start a real server on
   `127.0.0.1:0` and talk to it with a real WebSocket client and real HTTP.
+  Pusher compatibility has its own file, `tests/pusher.rs`, and
+  `compat/pusher` checks the same behaviour through Pusher's own libraries.
 - **Wire format** → serialization tests in `tickcast-protocol` that assert the
   exact JSON string.
 - Test names state the behaviour: `drop_policy_skips_frame_for_full_queue`,

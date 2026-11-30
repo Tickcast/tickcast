@@ -124,6 +124,9 @@ strips the prefix to get the channel name.
 - **One static-ish binary, about 4 MB.** No runtime, no required database.
 - **JavaScript and TypeScript client** for browsers and Node.js, with
   reconnect, resubscribe and gap detection ([clients/js](clients/js)).
+- **Pusher compatible.** Applications written for Pusher, with `pusher-js`,
+  Laravel Echo or Pusher's server libraries, work by changing the host they
+  point at ([docs/pusher.md](docs/pusher.md)).
 
 ## Benchmarks
 
@@ -140,8 +143,10 @@ median of three runs. Method, full tables and caveats are in
 | The same at 800,000 deliveries/s: delivered, p99 | 100%, 69 ms | 100%, 1.1 s | 95%, 26 s | 91%, 38 s |
 
 At lighter loads the four servers are within a millisecond or two of each
-other. This is a workstation, not dedicated hardware; that run is on the
-roadmap.
+other. Through its Pusher-compatible endpoints, the protocol Sockudo and
+Soketi speak, Tickcast measures the same as through its own: 2.9 KB per
+connection and a p99 of 60 ms and 71 ms in the last two rows. This is a
+workstation, not dedicated hardware; that run is on the roadmap.
 
 `bench/compare.sh` runs the whole comparison in Docker and `bench/report.py`
 prints its tables; the exact commands are under
@@ -189,6 +194,23 @@ const realtime = new Tickcast({
 realtime.subscribe("scores", (message) => console.log(message.data));
 ```
 
+**Pusher's libraries.** Start the server with `--pusher-app-id`,
+`--pusher-app-key` and `--pusher-app-secret`, and `pusher-js`, Laravel Echo
+and Pusher's server libraries connect to it as they do to Pusher. Public,
+private and cache channels and the events API are covered; presence channels
+and client events are not yet. [docs/pusher.md](docs/pusher.md) has the
+details, including what to set before exposing it, since Pusher clients
+connect without a token. CI runs Pusher's own libraries against the server.
+
+```js
+const pusher = new Pusher("my-key", {
+  cluster: "unused",
+  wsHost: "rt.example.com",
+  forceTLS: true,
+  enabledTransports: ["ws", "wss"],
+});
+```
+
 **Any other language.** Every frame is one JSON object in a WebSocket text
 frame, so any WebSocket library can speak the protocol.
 [docs/protocol.md](docs/protocol.md) is the specification. Client SDKs for
@@ -206,6 +228,11 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--dev` | `TICKCAST_DEV` | off | Allow starting without the two secrets |
 | `--redis-url` | `TICKCAST_REDIS_URL` | none | Enable Redis ingest |
 | `--redis-prefix` | `TICKCAST_REDIS_PREFIX` | `tickcast:` | Redis channel prefix to forward |
+| `--pusher-app-id` | `TICKCAST_PUSHER_APP_ID` | none | With the next two, turns on Pusher compatibility |
+| `--pusher-app-key` | `TICKCAST_PUSHER_APP_KEY` | none | Key Pusher clients connect with |
+| `--pusher-app-secret` | `TICKCAST_PUSHER_APP_SECRET` | none | Secret that signs Pusher API requests and private channels |
+| `--pusher-max-connections` | `TICKCAST_PUSHER_MAX_CONNECTIONS` | `0` | Pusher clients connected at once; `0` is no limit of their own |
+| `--pusher-max-channels` | `TICKCAST_PUSHER_MAX_CHANNELS` | `500000` | A Pusher subscription creates no new channel once the server holds this many |
 | `--channel-buffer` | `TICKCAST_CHANNEL_BUFFER` | `256` | Messages a channel keeps for subscribers that have not read them yet |
 | `--channel-buffer-secs` | `TICKCAST_CHANNEL_BUFFER_SECS` | `10` | Longest a channel keeps a message for subscribers that have not read it |
 | `--slow-consumer` | `TICKCAST_SLOW_CONSUMER` | `drop` | For a subscriber that falls behind: `drop` the messages the channel no longer keeps, `disconnect` it, or `conflate` to the newest message |
@@ -228,7 +255,9 @@ crates/
   tickcast-server    The `tickcast` binary: WebSocket, HTTP API, auth, Redis ingest.
   tickcast-bench     The `tickcast-bench` load generator.
 clients/js         JavaScript and TypeScript client.
+compat/pusher      Pusher's own libraries run against the server.
 docs/protocol.md   Protocol specification.
+docs/pusher.md     Pusher compatibility: what is covered and how to use it.
 docs/benchmarks.md Comparison with other gateways, and how to reproduce it.
 bench/compare.sh   Script that runs the comparison.
 ```
@@ -237,6 +266,7 @@ bench/compare.sh   Script that runs the comparison.
 
 - History and gap recovery on reconnect, using the per-channel `seq`.
 - Delta compression for JSON payloads.
+- Pusher presence channels and client events.
 - Multi-node clustering.
 - Client SDKs for Swift and Kotlin.
 - Benchmarks on dedicated hardware with the load generator on its own machine.

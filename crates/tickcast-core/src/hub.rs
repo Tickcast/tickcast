@@ -101,6 +101,9 @@ pub struct PublishOutcome {
 struct Entry<F> {
     frame: F,
     at: Instant,
+    /// Whether the frame is kept as the channel's last value once it is the
+    /// newest and everyone has read it.
+    retained: bool,
 }
 
 /// The recent history of a channel.
@@ -240,10 +243,25 @@ impl<F: Clone> Hub<F> {
         conn: ConnId,
         wake: &Arc<Notify>,
     ) -> Result<(Subscription<F>, Subscribed<F>), HubError> {
+        self.subscribe_within(channel, conn, wake, self.config.max_channels)
+    }
+
+    /// Like [`Hub::subscribe`], but a channel that does not exist yet is only
+    /// created while the hub holds fewer than `max_channels` channels. A
+    /// lower number than [`HubConfig::max_channels`] keeps one kind of
+    /// subscriber from using up the room every other kind needs.
+    pub fn subscribe_within(
+        &self,
+        channel: &str,
+        conn: ConnId,
+        wake: &Arc<Notify>,
+        max_channels: usize,
+    ) -> Result<(Subscription<F>, Subscribed<F>), HubError> {
+        let max_channels = max_channels.min(self.config.max_channels);
         loop {
             let entry = match self.lookup(channel) {
                 Some(entry) => entry,
-                None if self.channel_count() >= self.config.max_channels => {
+                None if self.channel_count() >= max_channels => {
                     return Err(HubError::ChannelLimit);
                 }
                 None => self.create(channel),
@@ -261,9 +279,7 @@ impl<F: Clone> Hub<F> {
                 let last = log
                     .frames
                     .back()
-                    .filter(|newest| {
-                        self.config.retain_last && !self.is_expired(newest.at, Instant::now())
-                    })
+                    .filter(|newest| newest.retained && !self.is_expired(newest.at, Instant::now()))
                     .map(|newest| newest.frame.clone());
                 Subscribed {
                     seq: log.head,
@@ -296,7 +312,28 @@ impl<F: Clone> Hub<F> {
     ///
     /// `encode` receives the sequence number assigned to the message and
     /// returns the frame. It runs once, whatever the number of subscribers.
+    /// The message becomes the channel's last value if
+    /// [`HubConfig::retain_last`] is on.
     pub fn publish(&self, channel: &str, encode: impl FnOnce(u64) -> F) -> PublishOutcome {
+        self.publish_as(channel, self.config.retain_last, encode)
+    }
+
+    /// Like [`Hub::publish`], but the message is never kept as the channel's
+    /// last value: it reaches whoever is subscribed now and nobody later.
+    pub fn publish_transient(
+        &self,
+        channel: &str,
+        encode: impl FnOnce(u64) -> F,
+    ) -> PublishOutcome {
+        self.publish_as(channel, false, encode)
+    }
+
+    fn publish_as(
+        &self,
+        channel: &str,
+        retained: bool,
+        encode: impl FnOnce(u64) -> F,
+    ) -> PublishOutcome {
         const NOT_PUBLISHED: PublishOutcome = PublishOutcome {
             seq: 0,
             subscribers: 0,
@@ -310,8 +347,7 @@ impl<F: Clone> Hub<F> {
                 None => {
                     // Nobody is subscribed. The message is only worth keeping
                     // as the channel's last value.
-                    let can_retain =
-                        self.config.retain_last && self.channel_count() < self.config.max_channels;
+                    let can_retain = retained && self.channel_count() < self.config.max_channels;
                     if !can_retain {
                         return NOT_PUBLISHED;
                     }
@@ -333,7 +369,11 @@ impl<F: Clone> Hub<F> {
                 let frame = encode(seq);
                 let now = Instant::now();
                 log.head = seq;
-                log.frames.push_back(Entry { frame, at: now });
+                log.frames.push_back(Entry {
+                    frame,
+                    at: now,
+                    retained,
+                });
                 self.trim(&mut log, now);
                 entry.head.store(seq, Ordering::Release);
                 seq
@@ -346,8 +386,10 @@ impl<F: Clone> Hub<F> {
                 // Nobody can be waiting for the older frames: a subscriber
                 // that arrives later starts after the newest one. Without
                 // this, every channel nobody watches would hold a full log.
+                // The newest stays only as the channel's last value.
                 let mut log = write(&entry.log);
-                let unreachable = log.frames.len().saturating_sub(1);
+                let keep = usize::from(retained);
+                let unreachable = log.frames.len().saturating_sub(keep);
                 log.frames.drain(..unreachable);
             }
             for wake in wakers.values() {
@@ -508,7 +550,7 @@ impl<F: Clone> Hub<F> {
             return false;
         }
         let mut log = write(&channel.log);
-        if self.config.retain_last && !log.frames.is_empty() {
+        if log.frames.back().is_some_and(|newest| newest.retained) {
             return false;
         }
         log.closed = true;
@@ -529,12 +571,13 @@ impl<F: Clone> Hub<F> {
         }
         let last_is_stale = log.frames.len() == 1
             && log.frames.front().is_some_and(|entry| {
-                too_old(entry) && (!self.config.retain_last || self.is_expired(entry.at, now))
+                too_old(entry) && (!entry.retained || self.is_expired(entry.at, now))
             });
+        let was_retained = log.frames.front().is_some_and(|entry| entry.retained);
         if last_is_stale {
             log.frames.clear();
         }
-        last_is_stale && self.config.retain_last
+        last_is_stale && was_retained
     }
 
     /// `true` once a frame retained at `at` is older than the configured TTL.
@@ -886,6 +929,31 @@ mod tests {
     }
 
     #[test]
+    fn transient_messages_are_delivered_but_never_retained() {
+        let hub = hub(HubConfig::default());
+        // Nobody is subscribed: the message goes nowhere and leaves nothing.
+        assert_eq!(hub.publish_transient("chat", |seq| seq).seq, 0);
+        assert_eq!(hub.stats().channels, 0);
+
+        let (mut first, _) = join(&hub, "chat");
+        hub.publish_transient("chat", |seq| seq);
+        assert_eq!(read_all(&hub, &mut first, 64), Ok(vec![1]));
+        let (_, late) = join(&hub, "chat");
+        assert_eq!((late.seq, late.last), (1, None));
+
+        // A retained message after it is kept; a transient one after that
+        // replaces it as the newest, so there is nothing to hand out again.
+        hub.publish("chat", |seq| seq);
+        assert_eq!(join(&hub, "chat").1.last, Some(2));
+        hub.publish_transient("chat", |seq| seq);
+        assert_eq!(join(&hub, "chat").1.last, None);
+
+        // With nothing retained the channel goes when its last subscriber does.
+        hub.unsubscribe(first);
+        assert_eq!(hub.stats().channels, 0);
+    }
+
+    #[test]
     fn sweep_frees_idle_channels_and_keeps_subscribed_ones() {
         let ttl = Duration::from_secs(60);
         let hub = hub(HubConfig {
@@ -989,6 +1057,28 @@ mod tests {
             Some(HubError::AlreadySubscribed)
         );
         assert_eq!(hub.stats().subscriptions, 1);
+    }
+
+    #[test]
+    fn a_lower_channel_budget_leaves_room_for_other_subscribers() {
+        let hub = hub(HubConfig {
+            max_channels: 3,
+            ..HubConfig::default()
+        });
+        let conn = hub.next_conn_id();
+        let _a = hub.subscribe_within("a", conn, &wake(), 2).expect("first");
+        let _b = hub.subscribe_within("b", conn, &wake(), 2).expect("second");
+
+        assert_eq!(
+            hub.subscribe_within("c", conn, &wake(), 2).err(),
+            Some(HubError::ChannelLimit)
+        );
+        // An existing channel can still be joined, and the full budget is
+        // there for whoever has it.
+        assert!(hub
+            .subscribe_within("a", hub.next_conn_id(), &wake(), 2)
+            .is_ok());
+        assert!(hub.subscribe("c", conn, &wake()).is_ok());
     }
 
     #[test]
