@@ -30,7 +30,7 @@ jobs:
       - run: cargo test --workspace --locked
 
   js-client:
-    name: JavaScript client
+    name: JavaScript client and Pusher libraries
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -51,6 +51,13 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+        env:
+          TICKCAST_BIN: ${{ github.workspace }}/target/debug/tickcast
+      # Pusher's own client and server libraries against the same binary.
+      - run: npm ci
+        working-directory: compat/pusher
+      - run: npm test
+        working-directory: compat/pusher
         env:
           TICKCAST_BIN: ${{ github.workspace }}/target/debug/tickcast
 

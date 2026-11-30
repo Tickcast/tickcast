@@ -24,6 +24,11 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+# Pusher compatibility: HMAC-SHA256 signs subscriptions and API requests,
+# and API requests carry the MD5 of their body.
+hmac.workspace = true
+md-5.workspace = true
+sha2.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 jsonwebtoken.workspace = true

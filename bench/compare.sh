@@ -1,5 +1,8 @@
 #!/bin/sh
-# Usage: compare.sh <tickcast|centrifugo|sockudo|soketi>
+# Usage: compare.sh <tickcast|tickcast-pusher|centrifugo|sockudo|soketi>
+#
+# `tickcast-pusher` is Tickcast spoken to through its Pusher-compatible
+# endpoints, which is the like-for-like comparison with Sockudo and Soketi.
 #
 # Runs one server in a container pinned to SERVER_CPUS, loads it with
 # tickcast-bench from a second container pinned to LOAD_CPUS, and appends
@@ -27,7 +30,7 @@
 # The server machine needs Docker and key-based ssh access. Both containers
 # then use the host's network, so raise net.ipv4.ip_local_port_range on the
 # generator machine for more than about 28,000 connections.
-T=${1:?usage: compare.sh <tickcast|centrifugo|sockudo|soketi>}
+T=${1:?usage: compare.sh <tickcast|tickcast-pusher|centrifugo|sockudo|soketi>}
 D=${BENCH_DIR:-/tmp/tickcast-bench}
 RESULTS=${RESULTS:-$PWD/bench-results.jsonl}
 RUNS=${RUNS:-3}
@@ -65,6 +68,12 @@ case "$T" in
     IMAGE=$BASE_IMAGE PORT=8080
     RUN="-v $D:/b:ro $IMAGE /b/tickcast --dev --listen $LISTEN:$PORT"
     BARGS="--protocol tickcast" ;;
+  tickcast-pusher)
+    IMAGE=$BASE_IMAGE PORT=8080
+    # The application the generator's Pusher defaults name.
+    RUN="-v $D:/b:ro $IMAGE /b/tickcast --dev --listen $LISTEN:$PORT \
+      --pusher-app-id app-id --pusher-app-key app-key --pusher-app-secret app-secret"
+    BARGS="--protocol pusher" ;;
   centrifugo)
     IMAGE=$CENTRIFUGO_IMAGE PORT=8000
     RUN="-e CENTRIFUGO_CLIENT_ALLOW_ANONYMOUS_CONNECT_WITHOUT_TOKEN=true \

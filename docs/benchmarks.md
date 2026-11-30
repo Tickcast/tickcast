@@ -85,6 +85,12 @@ a few hours after the other servers and in the same way.
   Centrifugo also delivers everything, with a p99 of 144 ms and 1.1 s.
   Sockudo and Soketi are overloaded from 200,000 and lose messages at
   800,000.
+- **The Pusher protocol.** `tickcast-pusher` is Tickcast spoken to through
+  its Pusher-compatible endpoints, the same protocol and the same generator
+  code as for Sockudo and Soketi. It measures like Tickcast's own protocol:
+  2.9 KB per idle connection, a p99 of 2.2 ms at 100,000 deliveries per
+  second over 100 channels, and 60 ms and 71 ms in the two heavier
+  hot-channel rows, where Sockudo and Soketi take seconds.
 - **The floor in test C.** Even at 50,000 deliveries per second, with the
   CPU a third used, the median is 33 to 47 ms for every server. One CPU
   takes that long to write the same message to 10,000 sockets, about 7
@@ -101,6 +107,7 @@ a few hours after the other servers and in the same way.
 | Server | Image | Server CPUs | Generator CPUs | Memory limit | Machines |
 |---|---|---|---|---|---|
 | tickcast | `debian:bookworm-slim` | 7 | 3-6,11-14 | 4g | one |
+| tickcast-pusher | `debian:bookworm-slim` | 7 | 3-6,11-14 | 4g | one |
 | centrifugo | `centrifugo/centrifugo:v6.10.3` | 7 | 3-6,11-14 | 4g | one |
 | centrifugo-tuned | `centrifugo/centrifugo:v6.10.3` with `-e CENTRIFUGO_WEBSOCKET_READ_BUFFER_SIZE=1024 -e CENTRIFUGO_WEBSOCKET_USE_WRITE_BUFFER_POOL=true` | 7 | 3-6,11-14 | 4g | one |
 | sockudo | `sockudo/sockudo:5.2.0` | 7 | 3-6,11-14 | 4g | one |
@@ -112,6 +119,7 @@ a few hours after the other servers and in the same way.
 | Server | Connections | Runs | Memory at start | Memory holding | Per connection | Container total per connection |
 |---|---|---|---|---|---|---|
 | tickcast | 20,000 | 3 | 5.0 MB (4.9 to 5.1) | 59.3 MB (59.2 to 59.5) | 2.78 KB | 6.67 KB (6.67 to 6.68) |
+| tickcast-pusher | 20,000 | 3 | 5.1 MB | 61.2 MB (61.0 to 61.2) | 2.88 KB (2.86 to 2.88) | 6.76 KB (6.76 to 6.77) |
 | centrifugo | 20,000 | 3 | 69.5 MB (69.1 to 69.7) | 753.1 MB (698.6 to 769.2) | 35.00 KB (32.20 to 35.85) | 40.66 KB (37.85 to 41.49) |
 | centrifugo-tuned | 20,000 | 3 | 69.8 MB (67.3 to 69.8) | 590.7 MB (590.1 to 610.8) | 26.77 KB (26.67 to 27.70) | 32.30 KB (32.30 to 33.34) |
 | sockudo | 10,000 | 3 | 59.4 MB (59.1 to 62.2) | 2,368.1 MB (2,362.9 to 2,375.9) | 236.12 KB (235.87 to 237.24) | 256.33 KB (256.27 to 256.45) |
@@ -128,6 +136,10 @@ a few hours after the other servers and in the same way.
 | tickcast | 10 | 100,000 | 3 | 100.0% | 1.49 (0.89 to 1.69) | 2.56 (1.91 to 2.74) | 2.99 (2.32 to 3.15) | 2 (1 to 2) | 45% (45 to 56) | 8% (8 to 13) |
 | tickcast | 20 | 200,000 | 3 | 100.0% | 1.36 (1.35 to 1.59) | 126.80 (121.10 to 138.19) | 250.48 (246.60 to 304.46) | 2 | 95% (94 to 96) | 15% (14 to 16) |
 | tickcast | 50 | 500,000 | 3 | 100.0% | 64.84 (55.29 to 93.75) | 377.65 (288.37 to 433.81) | 482.25 (410.22 to 514.61) | 9 (1 to 13) | 100% | 14% (12 to 18) |
+| tickcast-pusher | 5 | 50,000 | 3 | 100.0% | 1.19 (1.00 to 1.60) | 1.94 (1.78 to 2.36) | 2.21 (1.95 to 2.79) | 2 (1 to 2) | 34% (34 to 36) | 13% (11 to 17) |
+| tickcast-pusher | 10 | 100,000 | 3 | 100.0% | 1.26 (1.04 to 1.51) | 2.20 (2.00 to 2.47) | 2.60 (2.39 to 2.97) | 2 (1 to 2) | 55% (55 to 64) | 17% (17 to 19) |
+| tickcast-pusher | 20 | 200,000 | 3 | 100.0% | 2.23 (1.72 to 2.37) | 220.36 (124.74 to 313.98) | 337.53 (250.21 to 546.73) | 3 (2 to 4) | 99% (98 to 100) | 17% (12 to 20) |
+| tickcast-pusher | 50 | 500,000 | 3 | 100.0% | 107.84 (105.17 to 110.41) | 484.56 (484.36 to 510.51) | 610.75 (563.75 to 770.72) | 10 (9 to 38) | 100% | 15% (13 to 15) |
 | centrifugo | 5 | 50,000 | 3 | 100.0% | 1.95 (1.22 to 2.00) | 2.79 (2.04 to 2.83) | 4.08 (3.03 to 4.54) | 2 (1 to 3) | 43% (42 to 44) | 13% (12 to 15) |
 | centrifugo | 10 | 100,000 | 3 | 100.0% | 1.52 (1.11 to 1.79) | 3.14 (2.96 to 3.14) | 4.67 (4.60 to 47.08) | 3 (2 to 6) | 75% (75 to 76) | 11% (11 to 16) |
 | centrifugo | 20 | 200,000 | 3 | 100.0% | 139.78 (134.94 to 142.75) | 1,614.88 (1,545.83 to 1,618.70) | 2,671.97 (2,603.53 to 2,995.77) | 86 (62 to 115) | 100% | 15% (12 to 16) |
@@ -150,6 +162,9 @@ Rate is messages per second per channel. Latency runs from the time a message wa
 | tickcast | 5 | 50,000 | 3 | 100.0% | 33.67 (32.69 to 33.92) | 68.43 (67.35 to 69.53) | 71.73 (71.05 to 73.04) | 2 (1 to 2) | 33% (33 to 34) | 4% (4 to 5) |
 | tickcast | 20 | 200,000 | 3 | 100.0% | 24.75 (24.45 to 24.94) | 60.07 (57.90 to 61.18) | 74.03 (69.15 to 74.38) | 1 (1 to 2) | 91% (91 to 92) | 14% (14 to 15) |
 | tickcast | 80 | 800,000 | 3 | 100.0% | 29.49 (28.83 to 29.51) | 69.47 (68.70 to 70.84) | 87.78 (87.29 to 103.13) | 1 | 100% | 16% (16 to 18) |
+| tickcast-pusher | 5 | 50,000 | 3 | 100.0% | 32.99 (32.92 to 33.21) | 66.98 (66.35 to 67.05) | 69.75 (69.25 to 85.39) | 1 (1 to 2) | 32% (31 to 33) | 7% (6 to 12) |
+| tickcast-pusher | 20 | 200,000 | 3 | 100.0% | 26.49 (26.19 to 28.59) | 60.11 (59.41 to 65.57) | 69.26 (68.11 to 70.42) | 2 (1 to 2) | 97% (96 to 98) | 21% (18 to 21) |
+| tickcast-pusher | 80 | 800,000 | 3 | 100.0% | 31.16 (30.97 to 31.43) | 70.73 (70.45 to 72.07) | 99.38 (93.82 to 100.17) | 1 (1 to 2) | 100% | 22% (21 to 24) |
 | centrifugo | 5 | 50,000 | 3 | 100.0% | 46.59 (46.52 to 47.42) | 85.44 (84.47 to 86.64) | 93.03 (87.66 to 105.78) | 1 (1 to 2) | 43% (43 to 44) | 10% (9 to 12) |
 | centrifugo | 20 | 200,000 | 3 | 100.0% | 77.83 (77.15 to 78.00) | 143.66 (143.32 to 147.03) | 162.68 (160.79 to 164.83) | 1 (1 to 2) | 100% | 16% (15 to 17) |
 | centrifugo | 80 | 800,000 | 3 | 100.0% | 195.65 (189.06 to 226.43) | 1,119.59 (999.55 to 1,161.46) | 1,560.02 (1,552.16 to 1,675.20) | 2 | 100% | 14% (13 to 15) |
@@ -193,7 +208,7 @@ cp target/release/tickcast target/release/tickcast-bench /tmp/tickcast-bench/
 # Server on CPU 7, generator on CPUs 3-6 and their hyper-threads. Check
 # `lscpu -e` and pick CPUs that do not share a core.
 export SERVER_CPUS=7 LOAD_CPUS=3-6,11-14 RESULTS=$PWD/bench-results.jsonl
-for server in tickcast centrifugo sockudo soketi; do
+for server in tickcast tickcast-pusher centrifugo sockudo soketi; do
   bench/compare.sh $server
 done
 bench/report.py bench-results.jsonl

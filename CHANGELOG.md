@@ -50,6 +50,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Pusher compatibility. With `--pusher-app-id`, `--pusher-app-key` and
+  `--pusher-app-secret` the server speaks the Pusher Channels protocol at
+  `/app/{key}` and accepts Pusher's HTTP API at `/apps/{id}/events` and
+  `/apps/{id}/batch_events`, so `pusher-js`, Laravel Echo and Pusher's server
+  libraries work unchanged. Public, private and cache channels, request
+  signing and `socket_id` exclusion are covered; presence channels and
+  client events are not. Pusher clients need no token, so they have their
+  own limits, `--pusher-max-connections` and `--pusher-max-channels`. See
+  `docs/pusher.md`.
+- `bench/compare.sh tickcast-pusher` loads Tickcast through those endpoints.
 - `--slow-consumer conflate`: a subscriber with several messages of a
   channel waiting gets only the newest. The metric
   `tickcast_messages_conflated_total` counts the ones skipped.

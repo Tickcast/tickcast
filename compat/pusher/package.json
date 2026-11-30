@@ -1,0 +1,17 @@
+{
+  "name": "tickcast-pusher-compat",
+  "private": true,
+  "description": "Runs Pusher's own client and server libraries against Tickcast",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"*.test.js\""
+  },
+  "devDependencies": {
+    "pusher": "^5.2.0",
+    "pusher-js": "^8.4.0"
+  }
+}
