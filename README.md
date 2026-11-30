@@ -109,10 +109,15 @@ strips the prefix to get the channel name.
 - **Last value on subscribe.** A client that joins late immediately gets the
   channel's most recent message, so a price board does not start empty. The
   message is kept for 24 hours unless you change `--retain-ttl-secs`.
-- **Slow consumers cannot hurt fast ones.** Every connection has a bounded
-  queue; a client that falls behind either loses messages or is disconnected,
-  by your choice. A client that stops reading altogether is closed once the
-  server has been unable to write to it for `--write-timeout-secs`.
+- **Slow consumers cannot hurt fast ones.** A message is stored once in its
+  channel and every subscriber reads it from there at its own pace; nothing
+  is queued per connection. A client that falls behind loses the oldest
+  messages, is disconnected, or gets only the newest value, by your choice.
+  A client that stops reading altogether is closed once the server has been
+  unable to write to it for `--write-timeout-secs`.
+- **Conflation.** With `--slow-consumer conflate`, a client that has several
+  updates of a channel waiting gets the latest one only, which is what a
+  price needs.
 - **JWT connection tokens** with per-channel permissions, and an API key for
   publishing.
 - **Prometheus metrics** at `/metrics`, health check at `/healthz`.
@@ -129,13 +134,14 @@ median of three runs. Method, full tables and caveats are in
 
 | | Tickcast | Centrifugo 6.10.3 | Sockudo 5.2.0 | Soketi 1.6.1 |
 |---|---|---|---|---|
-| Memory per idle connection | 5.2 KB | 35 KB (27 KB tuned) | 236 KB (133 KB tuned) | 3.6 KB |
-| 100 channels, 100,000 deliveries/s: p99 latency | 2.7 ms | 3.1 ms | 3.4 ms | 5.6 ms |
-| One channel, 10,000 subscribers, 200,000 deliveries/s: p99 | 68 ms | 144 ms | 2.0 s | 3.3 s |
-| The same at 800,000 deliveries/s: delivered, p99 | 100%, 89 ms | 100%, 1.1 s | 95%, 26 s | 91%, 38 s |
+| Memory per idle connection | 2.8 KB | 35 KB (27 KB tuned) | 236 KB (133 KB tuned) | 3.6 KB |
+| 100 channels, 100,000 deliveries/s: p99 latency | 2.6 ms | 3.1 ms | 3.4 ms | 5.6 ms |
+| One channel, 10,000 subscribers, 200,000 deliveries/s: p99 | 60 ms | 144 ms | 2.0 s | 3.3 s |
+| The same at 800,000 deliveries/s: delivered, p99 | 100%, 69 ms | 100%, 1.1 s | 95%, 26 s | 91%, 38 s |
 
-Soketi holds an idle connection in less memory than Tickcast. This is a
-workstation, not dedicated hardware; that run is on the roadmap.
+At lighter loads the four servers are within a millisecond or two of each
+other. This is a workstation, not dedicated hardware; that run is on the
+roadmap.
 
 `bench/compare.sh` runs the whole comparison in Docker and `bench/report.py`
 prints its tables; the exact commands are under
@@ -200,11 +206,12 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--dev` | `TICKCAST_DEV` | off | Allow starting without the two secrets |
 | `--redis-url` | `TICKCAST_REDIS_URL` | none | Enable Redis ingest |
 | `--redis-prefix` | `TICKCAST_REDIS_PREFIX` | `tickcast:` | Redis channel prefix to forward |
-| `--send-queue` | `TICKCAST_SEND_QUEUE` | `256` | Frames buffered per connection |
-| `--slow-consumer` | `TICKCAST_SLOW_CONSUMER` | `drop` | `drop` or `disconnect` |
+| `--channel-buffer` | `TICKCAST_CHANNEL_BUFFER` | `256` | Messages a channel keeps for subscribers that have not read them yet |
+| `--channel-buffer-secs` | `TICKCAST_CHANNEL_BUFFER_SECS` | `10` | Longest a channel keeps a message for subscribers that have not read it |
+| `--slow-consumer` | `TICKCAST_SLOW_CONSUMER` | `drop` | For a subscriber that falls behind: `drop` the messages the channel no longer keeps, `disconnect` it, or `conflate` to the newest message |
 | `--write-timeout-secs` | `TICKCAST_WRITE_TIMEOUT_SECS` | `10` | Close a client that takes none of the data waiting for it in this time |
 | `--no-retain` | `TICKCAST_NO_RETAIN` | off | Do not keep the last message per channel |
-| `--retain-ttl-secs` | `TICKCAST_RETAIN_TTL_SECS` | `86400` | Keep a channel's last message this long after it was published; `0` keeps it forever |
+| `--retain-ttl-secs` | `TICKCAST_RETAIN_TTL_SECS` | `86400` | Hand a channel's last message to new subscribers for this long after it was published; `0` is forever |
 | `--max-connections` | `TICKCAST_MAX_CONNECTIONS` | `0` | Open TCP connections, WebSocket and HTTP together; `0` is no limit |
 | `--http-header-timeout-secs` | `TICKCAST_HTTP_HEADER_TIMEOUT_SECS` | `30` | Close an HTTP connection that sends no complete request header in this time, including an idle kept-alive one |
 | `--max-subscriptions` | `TICKCAST_MAX_SUBSCRIPTIONS` | `100` | Per connection |
@@ -228,13 +235,11 @@ bench/compare.sh   Script that runs the comparison.
 
 ## Roadmap
 
-- Conflation: when a client is behind, send only the newest value per channel.
 - History and gap recovery on reconnect, using the per-channel `seq`.
 - Delta compression for JSON payloads.
 - Multi-node clustering.
 - Client SDKs for Swift and Kotlin.
 - Benchmarks on dedicated hardware with the load generator on its own machine.
-- Lower memory per connection.
 
 ## Contributing
 

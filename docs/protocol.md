@@ -66,10 +66,20 @@ Error codes: `bad_request`, `invalid_channel`, `forbidden`, `limit_exceeded`.
   after it was published; later subscribers get `sub_ok` alone. A channel
   with no subscribers and no kept message is forgotten, and its `seq` starts
   again at 1.
-- **At most once.** A message is delivered at most once. A gap in `seq`
-  means the client was too slow and messages were dropped; with
-  `--slow-consumer disconnect` the server instead closes the connection with
-  code 1008.
+- **At most once.** A message is delivered at most once. Every channel
+  keeps its most recent messages for subscribers that have not read them
+  yet: up to `--channel-buffer` of them (256 by default), each for at most
+  `--channel-buffer-secs` (10 by default). A subscriber further behind than
+  that has missed messages, and `--slow-consumer` decides what happens. A
+  channel nobody is subscribed to keeps only its last message.
+  - `drop` (the default): the client sees a gap in `seq` and continues with
+    the oldest message the channel still keeps.
+  - `disconnect`: the server closes the connection with code 1008 and
+    reason `slow consumer`.
+  - `conflate`: the client gets only the newest message of the channel
+    whenever more than one is waiting for it, not just when it is far
+    behind. Gaps in `seq` are then normal. Use it when only the latest
+    value matters, as with prices.
 - **Clients must keep reading.** The server buffers up to 128 KB of frames
   for a connection before writing them to its socket. If the socket takes
   none of a full buffer for `--write-timeout-secs` (10 seconds by default),
@@ -107,12 +117,14 @@ The key is checked before the body is read.
 `data` is any JSON value up to `--max-payload-bytes`. Response:
 
 ```json
-{"seq": 18, "delivered": 1042, "dropped": 0}
+{"seq": 18, "subscribers": 1042}
 ```
 
-`delivered` counts subscribers whose queue accepted the frame; `dropped`
-counts subscribers that were too slow. A `seq` of 0 means nobody was
-subscribed and retention is off.
+`subscribers` is how many connections were subscribed to the channel when
+the message was published. Whether each of them receives it depends on how
+well it keeps up; the server's `tickcast_messages_dropped_total` and
+`tickcast_messages_conflated_total` metrics count what was missed. A `seq`
+of 0 means nobody was subscribed and retention is off.
 
 | Status | Cause |
 |---|---|

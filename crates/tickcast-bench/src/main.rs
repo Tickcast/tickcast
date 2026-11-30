@@ -56,9 +56,15 @@ struct Args {
     #[arg(long, short = 'c', default_value_t = 1000)]
     connections: usize,
 
-    /// Channels the connections are spread across (one channel each).
+    /// Channels the connections are spread across.
     #[arg(long, default_value_t = 1)]
     channels: usize,
+
+    /// Channels every connection subscribes to. A real client often follows
+    /// many at once, which costs a server differently from many clients
+    /// following one each.
+    #[arg(long, default_value_t = 1)]
+    subscriptions: usize,
 
     /// Messages per second published to every channel. 0 only holds connections.
     #[arg(long, default_value_t = 10)]
@@ -135,6 +141,7 @@ impl Args {
                 .unwrap_or_default(),
             connections: self.connections,
             channels: self.channels,
+            subscriptions: self.subscriptions,
             rate: self.rate,
             duration_s: self.duration,
             payload_bytes: self.payload_bytes,
@@ -196,6 +203,10 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(args.channels > 0, "--channels must be at least 1");
     anyhow::ensure!(args.connections > 0, "--connections must be at least 1");
     anyhow::ensure!(args.max_in_flight > 0, "--max-in-flight must be at least 1");
+    anyhow::ensure!(
+        (1..=args.channels).contains(&args.subscriptions),
+        "--subscriptions must be between 1 and --channels"
+    );
 
     let target = args.target();
     let shared = Arc::new(Shared {
@@ -215,8 +226,11 @@ async fn main() -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     let mut subscribers = JoinSet::new();
     for index in 0..args.connections {
-        let channel = args.channel(index % args.channels);
-        subscribers.spawn(subscriber(shared.clone(), channel, stop_rx.clone()));
+        // Consecutive channels, starting where the connection's turn falls.
+        let channels = (0..args.subscriptions)
+            .map(|offset| args.channel((index + offset) % args.channels))
+            .collect();
+        subscribers.spawn(subscriber(shared.clone(), channels, stop_rx.clone()));
     }
 
     let ramp_timeout = Duration::from_secs(args.ramp_timeout);
@@ -290,12 +304,12 @@ type Socket =
 /// One connection: subscribe, then record the latency of every message.
 async fn subscriber(
     shared: Arc<Shared>,
-    channel: String,
+    channels: Vec<String>,
     mut stop: watch::Receiver<bool>,
 ) -> Vec<u32> {
     let connected = {
         let _permit = shared.ramp.acquire().await;
-        subscribe(&shared, &channel).await
+        subscribe(&shared, &channels).await
     };
     let mut socket = match connected {
         Ok(socket) => {
@@ -335,14 +349,17 @@ async fn subscriber(
     samples
 }
 
-/// Opens a socket and waits until the server confirms the subscription.
-async fn subscribe(shared: &Shared, channel: &str) -> anyhow::Result<Socket> {
+/// Opens a socket and waits until the server has confirmed a subscription
+/// to every one of `channels`.
+async fn subscribe(shared: &Shared, channels: &[String]) -> anyhow::Result<Socket> {
     let config = WebSocketConfig::default().read_buffer_size(CLIENT_READ_BUFFER_BYTES);
     let (mut socket, _) =
         connect_async_with_config(shared.ws_url.as_str(), Some(config), true).await?;
-    for frame in shared.target.subscribe_frames(channel) {
-        socket.send(Message::text(frame)).await?;
+    for frame in shared.target.subscribe_frames(channels) {
+        socket.feed(Message::text(frame)).await?;
     }
+    socket.flush().await?;
+    let mut confirmed = 0;
     let mut ignored = Vec::new();
     loop {
         let message = socket.next().await.context("closed before subscribing")??;
@@ -354,7 +371,8 @@ async fn subscribe(shared: &Shared, channel: &str) -> anyhow::Result<Socket> {
             if let Some(reply) = incoming.reply {
                 socket.send(Message::text(reply)).await?;
             }
-            if incoming.subscribed {
+            confirmed += incoming.subscribed;
+            if confirmed >= channels.len() {
                 return Ok(socket);
             }
         }

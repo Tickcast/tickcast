@@ -27,11 +27,14 @@ pub(crate) enum AuthError {
 }
 
 /// What an authenticated connection may do.
+///
+/// Every connection keeps one for its whole life, so the fields are the
+/// boxed forms, which are a third smaller than `String` and `Vec`.
 #[derive(Debug, Clone)]
 pub(crate) struct Grant {
-    pub(crate) subject: Option<String>,
+    pub(crate) subject: Option<Box<str>>,
     /// `None` grants every channel.
-    patterns: Option<Vec<String>>,
+    patterns: Option<Box<[String]>>,
     /// Token expiry, seconds since the Unix epoch. `None` never expires.
     expires_at: Option<u64>,
 }
@@ -104,8 +107,8 @@ impl Authorizer {
                 let token = token.ok_or(AuthError::MissingToken)?;
                 let claims = decode::<Claims>(token, key, validation)?.claims;
                 Ok(Grant {
-                    subject: claims.sub,
-                    patterns: claims.channels,
+                    subject: claims.sub.map(String::into_boxed_str),
+                    patterns: claims.channels.map(Vec::into_boxed_slice),
                     expires_at: Some(claims.exp),
                 })
             }
@@ -149,7 +152,7 @@ mod tests {
         assert!(Grant::anonymous().allows("any"));
         let limited = Grant {
             subject: None,
-            patterns: Some(vec!["a".into()]),
+            patterns: Some(vec!["a".into()].into_boxed_slice()),
             expires_at: None,
         };
         assert!(limited.allows("a"));

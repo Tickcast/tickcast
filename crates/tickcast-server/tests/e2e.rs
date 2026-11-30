@@ -212,7 +212,7 @@ async fn published_message_reaches_subscriber_and_is_retained() {
     .await;
     assert_eq!(response.status(), 200);
     let outcome: serde_json::Value = response.json().await.expect("json body");
-    assert_eq!(outcome, json!({"seq": 1, "delivered": 1, "dropped": 0}));
+    assert_eq!(outcome, json!({"seq": 1, "subscribers": 1}));
 
     let msg = next_frame(&mut first).await;
     assert_eq!((msg.op.as_str(), msg.seq), ("msg", Some(1)));
@@ -240,7 +240,7 @@ async fn unsubscribed_client_stops_receiving() {
 
     let response = publish(server.addr, None, json!({"channel": "a", "data": 1})).await;
     let outcome: serde_json::Value = response.json().await.expect("json body");
-    assert_eq!(outcome["delivered"], 0);
+    assert_eq!(outcome["subscribers"], 0);
 
     send(&mut client, json!({"op": "ping"})).await;
     assert_eq!(next_frame(&mut client).await.op, "pong");
@@ -384,9 +384,41 @@ async fn refuses_to_start_without_secrets_unless_dev() {
     assert!(Server::bind(config).await.is_err());
 }
 
+/// Messages published by [`flood`]: about 15 MB, far more than the socket
+/// buffers between the server and a client hold.
+const FLOOD: u64 = 250;
+
+/// Publishes [`FLOOD`] bulky messages to `channel`. A subscriber that is not
+/// reading has the server stuck writing to it well before the last one.
+async fn flood(http: &reqwest::Client, addr: SocketAddr, key: Option<&str>, channel: &str) {
+    let payload = bulky();
+    for _ in 0..FLOOD {
+        publish_outcome(http, addr, key, channel, &payload).await;
+    }
+}
+
+/// Reads until the message with sequence number [`FLOOD`] arrives and
+/// returns the sequence numbers received, which must be increasing.
+async fn read_to_end_of_flood(client: &mut Client) -> Vec<u64> {
+    let mut seen = Vec::new();
+    loop {
+        let frame = next_frame(client).await;
+        assert_eq!(frame.op, "msg");
+        let seq = frame.seq.expect("msg has a seq");
+        assert!(
+            seen.last().is_none_or(|last| *last < seq),
+            "{seen:?} then {seq}"
+        );
+        seen.push(seq);
+        if seq == FLOOD {
+            return seen;
+        }
+    }
+}
+
 #[tokio::test]
 async fn client_that_stops_reading_is_closed_after_the_write_timeout() {
-    let server = start(&["--dev", "--send-queue", "4", "--write-timeout-secs", "1"]).await;
+    let server = start(&["--dev", "--write-timeout-secs", "1"]).await;
     let http = reqwest::Client::new();
     let _stalled = subscribe_then_stop_reading(server.addr, None, "odds").await;
 
@@ -394,8 +426,7 @@ async fn client_that_stops_reading_is_closed_after_the_write_timeout() {
     // client, and only the write timeout can end that.
     let payload = bulky();
     until("the stalled client is disconnected", || async {
-        let outcome = publish_outcome(&http, server.addr, None, "odds", &payload).await;
-        outcome["delivered"] == 0 && outcome["dropped"] == 0
+        publish_outcome(&http, server.addr, None, "odds", &payload).await["subscribers"] == 0
     })
     .await;
     assert_eq!(
@@ -405,10 +436,52 @@ async fn client_that_stops_reading_is_closed_after_the_write_timeout() {
 }
 
 #[tokio::test]
-async fn disconnect_policy_closes_a_client_that_is_not_reading() {
+async fn slow_client_misses_messages_under_the_drop_policy() {
+    let server = start(&["--dev", "--channel-buffer", "4"]).await;
+    let http = reqwest::Client::new();
+    let mut slow = subscribe_then_stop_reading(server.addr, None, "odds").await;
+    flood(&http, server.addr, None, "odds").await;
+
+    // It gets what was already on its way, then what the channel still
+    // keeps, and stays connected.
+    let seen = read_to_end_of_flood(&mut slow).await;
+    assert!(
+        (seen.len() as u64) < FLOOD,
+        "received all {} messages",
+        seen.len()
+    );
+    assert!(metric(&http, server.addr, "tickcast_messages_dropped_total").await > 0);
+    send(&mut slow, json!({"op": "ping"})).await;
+    assert_eq!(next_frame(&mut slow).await.op, "pong");
+}
+
+#[tokio::test]
+async fn slow_client_gets_only_the_newest_message_under_the_conflate_policy() {
+    let server = start(&["--dev", "--slow-consumer", "conflate"]).await;
+    let http = reqwest::Client::new();
+    let mut slow = subscribe_then_stop_reading(server.addr, None, "odds").await;
+    flood(&http, server.addr, None, "odds").await;
+
+    // Everything written before the server got stuck, then straight to the
+    // newest message, although the channel still keeps the ones in between.
+    let seen = read_to_end_of_flood(&mut slow).await;
+    assert!(
+        (seen.len() as u64) < FLOOD,
+        "received all {} messages",
+        seen.len()
+    );
+    assert!(metric(&http, server.addr, "tickcast_messages_conflated_total").await > 0);
+    assert_eq!(
+        metric(&http, server.addr, "tickcast_messages_dropped_total").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn disconnect_policy_closes_a_client_that_fell_behind() {
     let server = start(&[
         "--dev",
-        "--send-queue",
+        "--channel-buffer",
         "4",
         "--slow-consumer",
         "disconnect",
@@ -418,18 +491,24 @@ async fn disconnect_policy_closes_a_client_that_is_not_reading() {
     ])
     .await;
     let http = reqwest::Client::new();
-    let _stalled = subscribe_then_stop_reading(server.addr, None, "odds").await;
+    let mut slow = subscribe_then_stop_reading(server.addr, None, "odds").await;
+    flood(&http, server.addr, None, "odds").await;
 
-    let payload = bulky();
-    until("the stalled client is evicted from the channel", || async {
-        publish_outcome(&http, server.addr, None, "odds", &payload).await["delivered"] == 0
+    // Once it reads again the server finds it has lost messages.
+    let closed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match slow.next().await {
+                Some(Ok(Message::Close(frame))) => break frame,
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break None,
+            }
+        }
     })
-    .await;
-
-    until("its connection is closed", || async {
-        metric(&http, server.addr, "tickcast_connections").await == 0
-    })
-    .await;
+    .await
+    .expect("server closes the connection");
+    let frame = closed.expect("close frame carries a reason");
+    assert_eq!(u16::from(frame.code), 1008);
+    assert_eq!(frame.reason.as_str(), "slow consumer");
     assert_eq!(
         metric(
             &http,
@@ -452,8 +531,6 @@ async fn token_expiry_closes_a_client_that_is_not_reading() {
         SECRET,
         "--api-key",
         API_KEY,
-        "--send-queue",
-        "4",
         "--write-timeout-secs",
         "600",
     ])
@@ -461,12 +538,10 @@ async fn token_expiry_closes_a_client_that_is_not_reading() {
     let http = reqwest::Client::new();
     // The token must outlive the time it takes to get the server stuck.
     let _stalled = subscribe_then_stop_reading(server.addr, Some(&token(None, 5)), "odds").await;
-
-    let payload = bulky();
-    until("the stalled client's queue overflows", || async {
-        publish_outcome(&http, server.addr, Some(API_KEY), "odds", &payload).await["dropped"] == 1
-    })
-    .await;
+    flood(&http, server.addr, Some(API_KEY), "odds").await;
+    // The server could not hand everything to the socket, so it is stuck
+    // writing and not simply waiting in its main loop.
+    assert!(metric(&http, server.addr, "tickcast_messages_delivered_total").await < FLOOD);
 
     until("its connection is closed", || async {
         metric(&http, server.addr, "tickcast_connections").await == 0
@@ -476,7 +551,15 @@ async fn token_expiry_closes_a_client_that_is_not_reading() {
 
 #[tokio::test]
 async fn retained_message_expires_after_its_ttl() {
-    let server = start(&["--dev", "--retain-ttl-secs", "1"]).await;
+    let server = start(&[
+        "--dev",
+        "--retain-ttl-secs",
+        "1",
+        // An unread message is also kept this long, whatever its TTL.
+        "--channel-buffer-secs",
+        "1",
+    ])
+    .await;
     let http = reqwest::Client::new();
     publish_outcome(&http, server.addr, None, "match:1", &json!({"home": 1.85})).await;
 
@@ -516,7 +599,7 @@ async fn retained_message_expires_after_its_ttl() {
 #[tokio::test]
 async fn slow_reader_that_keeps_reading_is_not_disconnected() {
     const FRAMES: u64 = 250;
-    let server = start(&["--dev", "--send-queue", "256", "--write-timeout-secs", "1"]).await;
+    let server = start(&["--dev", "--write-timeout-secs", "1"]).await;
     let http = reqwest::Client::new();
     let mut client = connect_with_small_buffer(server.addr, None).await;
     assert_eq!(next_frame(&mut client).await.op, "hello");
@@ -529,7 +612,7 @@ async fn slow_reader_that_keeps_reading_is_not_disconnected() {
     let publisher = async {
         for _ in 0..FRAMES {
             let outcome = publish_outcome(&http, server.addr, None, "odds", &payload).await;
-            assert_eq!(outcome["delivered"], 1);
+            assert_eq!(outcome["subscribers"], 1);
         }
     };
     // The pause is the slow client, not a wait for the server. Reading

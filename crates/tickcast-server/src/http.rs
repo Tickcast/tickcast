@@ -50,8 +50,7 @@ struct PublishRequest {
 #[derive(Serialize)]
 struct PublishResponse {
     seq: u64,
-    delivered: u64,
-    dropped: u64,
+    subscribers: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -119,8 +118,7 @@ async fn publish(
     let outcome = state.publish(&request.channel, request.data)?;
     Ok(Json(PublishResponse {
         seq: outcome.seq,
-        delivered: outcome.delivered,
-        dropped: outcome.dropped,
+        subscribers: outcome.subscribers,
     }))
 }
 
@@ -131,7 +129,7 @@ async fn healthz() -> &'static str {
 async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let stats = state.hub.stats();
     let connections = state.connections.load(Ordering::Relaxed);
-    let series: [(&str, &str, &str, u64); 10] = [
+    let series: [(&str, &str, &str, u64); 11] = [
         (
             "tickcast_connections",
             "gauge",
@@ -165,14 +163,20 @@ async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         (
             "tickcast_messages_delivered_total",
             "counter",
-            "Frames queued to subscribers.",
+            "Frames handed to connections for writing.",
             stats.delivered,
         ),
         (
             "tickcast_messages_dropped_total",
             "counter",
-            "Frames dropped for slow subscribers.",
+            "Frames slow subscribers missed because the channel no longer kept them.",
             stats.dropped,
+        ),
+        (
+            "tickcast_messages_conflated_total",
+            "counter",
+            "Frames skipped in favour of a newer one under the conflate policy.",
+            stats.conflated,
         ),
         (
             "tickcast_slow_consumers_disconnected_total",

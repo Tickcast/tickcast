@@ -1,7 +1,6 @@
 //! WebSocket endpoint: one task per connection, multiplexing client frames,
 //! outbound fan-out, keepalive and shutdown.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -16,9 +15,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::SinkExt;
 use serde::Deserialize;
-use tickcast_core::{ConnId, HubError, Subscriber};
+use tickcast_core::{ConnId, HubError, Lagged, Subscription};
 use tickcast_protocol::{validate_channel, ClientMsg, ErrorCode, ServerMsg};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::Notify;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
 use crate::auth::Grant;
@@ -40,6 +39,9 @@ const CLIENT_READ_BUFFER_BYTES: usize = 256;
 const WRITE_BUFFER_BYTES: usize = 128 * 1024;
 /// Room for the `msg` envelope and frame header around a payload.
 const FRAME_OVERHEAD_BYTES: usize = 1024;
+/// Frames taken from one channel before the connection's other channels,
+/// and then its socket, get their turn.
+const FRAMES_PER_TURN: usize = 64;
 /// How long a closing connection waits for the peer to take the close frame.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -86,7 +88,7 @@ enum End {
     TimedOut,
     /// The peer did not take outbound data within the write timeout.
     Stalled,
-    /// The hub evicted this connection as a slow consumer.
+    /// The connection lost frames and the policy is to disconnect it.
     SlowConsumer,
     /// The connection's token reached its expiry time.
     TokenExpired,
@@ -94,36 +96,48 @@ enum End {
     Shutdown,
 }
 
-async fn serve(mut socket: WebSocket, state: Arc<AppState>, grant: Grant) {
+/// Serves one connection until it ends.
+///
+/// Not an `async fn` on purpose. An `async fn` keeps every argument for the
+/// whole life of its future and also the copy it moves into its body, so the
+/// socket alone would be stored twice in every connection's task.
+fn serve(
+    mut socket: WebSocket,
+    state: Arc<AppState>,
+    grant: Grant,
+) -> impl Future<Output = ()> + Send {
     let mut session = Session::new(state.clone(), grant);
-    state.connections.fetch_add(1, Ordering::Relaxed);
-    tracing::debug!(sid = session.conn.get(), subject = ?session.grant.subject, "connected");
+    async move {
+        state.connections.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(sid = session.conn.get(), subject = ?session.grant.subject, "connected");
 
-    let end = run(&mut socket, &mut session).await;
+        let end = run(&mut socket, &mut session).await;
 
-    let close = match end {
-        End::SlowConsumer => Some((CLOSE_POLICY_VIOLATION, "slow consumer")),
-        End::TokenExpired => Some((CLOSE_POLICY_VIOLATION, "token expired")),
-        End::Shutdown => Some((CLOSE_GOING_AWAY, "server shutting down")),
-        // Nothing more can be written to a peer that is gone or not reading.
-        End::PeerGone | End::TimedOut | End::Stalled => None,
-    };
-    if let Some((code, reason)) = close {
-        let frame = CloseFrame {
-            code,
-            reason: reason.into(),
+        let close = match end {
+            End::SlowConsumer => Some((CLOSE_POLICY_VIOLATION, "slow consumer")),
+            End::TokenExpired => Some((CLOSE_POLICY_VIOLATION, "token expired")),
+            End::Shutdown => Some((CLOSE_GOING_AWAY, "server shutting down")),
+            // Nothing more can be written to a peer that is gone or not reading.
+            End::PeerGone | End::TimedOut | End::Stalled => None,
         };
-        // The peer may be gone or not reading, so this must not wait for it;
-        // nothing useful to do on failure either.
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(frame)))).await;
-    }
-    if matches!(end, End::Stalled) {
-        state.write_timeouts.fetch_add(1, Ordering::Relaxed);
-    }
+        if let Some((code, reason)) = close {
+            let frame = CloseFrame {
+                code,
+                reason: reason.into(),
+            };
+            // The peer may be gone or not reading, so this must not wait for it;
+            // nothing useful to do on failure either.
+            let _ =
+                tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(frame)))).await;
+        }
+        if matches!(end, End::Stalled) {
+            state.write_timeouts.fetch_add(1, Ordering::Relaxed);
+        }
 
-    session.release();
-    state.connections.fetch_sub(1, Ordering::Relaxed);
-    tracing::debug!(sid = session.conn.get(), "disconnected");
+        session.release();
+        state.connections.fetch_sub(1, Ordering::Relaxed);
+        tracing::debug!(sid = session.conn.get(), "disconnected");
+    }
 }
 
 async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
@@ -138,7 +152,6 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
     // waits for them, and so does every write: a peer that stops reading
     // must not be able to keep its connection by blocking the writer.
     let mut shutdown = state.shutdown.clone();
-    let kick = session.kick.clone();
     // A connection must not outlive the token that authorized it.
     let token_ttl = session.grant.expires_in();
     let ended = async move {
@@ -150,12 +163,13 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
         };
         tokio::select! {
             biased;
-            () = kick.notified() => End::SlowConsumer,
             () = token_expired => End::TokenExpired,
             _ = shutdown.changed() => End::Shutdown,
         }
     };
     tokio::pin!(ended);
+    // Notified whenever one of this connection's channels has a new frame.
+    let wake = session.wake.clone();
 
     let hello = encode(&ServerMsg::Hello {
         sid: session.conn.get(),
@@ -167,7 +181,8 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
     let mut outbound = vec![Message::Text(hello)];
     loop {
         if !outbound.is_empty() {
-            if let Err(end) = write(socket, outbound, ended.as_mut(), write_timeout).await {
+            let sent = write(socket, outbound.into_iter(), ended.as_mut(), write_timeout);
+            if let Err(end) = sent.await {
                 return end;
             }
         }
@@ -188,14 +203,10 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
                 };
                 replies.into_iter().map(Message::Text).collect()
             }
-            Some(frame) = session.rx.recv() => {
-                // Drain whatever is already queued so a burst costs one flush.
-                let mut batch = vec![Message::Text(frame)];
-                while let Ok(next) = session.rx.try_recv() {
-                    batch.push(Message::Text(next));
-                }
-                batch
-            }
+            () = wake.notified() => match session.collect() {
+                Ok(batch) => batch,
+                Err(Lagged) => return End::SlowConsumer,
+            },
             _ = ping.tick() => {
                 if !alive {
                     return End::TimedOut;
@@ -213,41 +224,53 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
 /// when the peer goes `limit` without taking a buffer of data. A peer that
 /// is slow but keeps reading is not cut off, however much is queued for it.
 /// After an error the socket is left mid-write and must only be closed.
-async fn write(
-    socket: &mut WebSocket,
-    messages: Vec<Message>,
-    mut ended: Pin<&mut impl Future<Output = End>>,
+///
+/// Like [`serve`], not an `async fn`, so that the arguments are stored once.
+// The lint asks for exactly the `async fn` this is avoiding.
+#[allow(clippy::manual_async_fn)]
+fn write<'a, E>(
+    socket: &'a mut WebSocket,
+    mut messages: std::vec::IntoIter<Message>,
+    mut ended: Pin<&'a mut E>,
     limit: Duration,
-) -> Result<(), End> {
-    // Nothing is written once the connection has been told to end.
-    let ended_now = std::future::poll_fn(|cx| Poll::Ready(ended.as_mut().poll(cx))).await;
-    if let Poll::Ready(end) = ended_now {
-        return Err(end);
-    }
-    for message in messages {
-        // Buffers the frame. It waits only if the buffer is full and the
-        // socket is not taking it.
-        step(socket.feed(message), ended.as_mut(), limit).await?;
-    }
-    step(socket.flush(), ended.as_mut(), limit).await
-}
+) -> impl Future<Output = Result<(), End>> + Send + 'a
+where
+    E: Future<Output = End> + Send,
+{
+    async move {
+        /// Runs one part of the write, which finishes at once on a healthy
+        /// socket. A macro and not a function taking the part as a future,
+        /// for the same reason: the future would be stored twice.
+        macro_rules! bounded {
+            ($part:expr) => {
+                tokio::select! {
+                    // In this order a part that does not block costs nothing
+                    // more: the other branches are reached only while the
+                    // socket is not taking data.
+                    biased;
+                    // An error includes a write buffer over its ceiling.
+                    done = $part => done.map_err(|_: axum::Error| End::PeerGone),
+                    end = ended.as_mut() => Err(end),
+                    // Boxed so that the timer costs a connection memory only
+                    // while its write is blocked, not for its whole life.
+                    () = async { Box::pin(tokio::time::sleep(limit)).await } => Err(End::Stalled),
+                }
+            };
+        }
 
-/// Runs one part of a write that should finish at once on a healthy socket.
-async fn step(
-    part: impl Future<Output = Result<(), axum::Error>>,
-    ended: Pin<&mut impl Future<Output = End>>,
-    limit: Duration,
-) -> Result<(), End> {
-    tokio::select! {
-        // In this order a part that does not block costs nothing more: the
-        // other branches are reached only while the socket is not taking data.
-        biased;
-        // An error includes a write buffer over its ceiling.
-        done = part => done.map_err(|_| End::PeerGone),
-        end = ended => Err(end),
-        // Boxed so that the timer costs a connection memory only while its
-        // write is blocked, not for its whole life.
-        () = async { Box::pin(tokio::time::sleep(limit)).await } => Err(End::Stalled),
+        // Nothing is written once the connection has been told to end.
+        let ended_now = std::future::poll_fn(|cx| Poll::Ready(ended.as_mut().poll(cx))).await;
+        if let Poll::Ready(end) = ended_now {
+            return Err(end);
+        }
+        // `by_ref`, because a loop over the iterator itself would move it
+        // into a second copy.
+        for message in messages.by_ref() {
+            // Buffers the frame. It waits only if the buffer is full and the
+            // socket is not taking it.
+            bounded!(socket.feed(message))?;
+        }
+        bounded!(socket.flush())
     }
 }
 
@@ -265,24 +288,54 @@ struct Session {
     state: Arc<AppState>,
     conn: ConnId,
     grant: Grant,
-    subscriptions: HashSet<String>,
-    tx: mpsc::Sender<Frame>,
-    rx: mpsc::Receiver<Frame>,
-    kick: Arc<Notify>,
+    /// A list, not a map: a connection has few subscriptions, every one of
+    /// them is visited whenever the connection is woken, and an empty list
+    /// costs an idle connection nothing.
+    subscriptions: Vec<Subscription<Frame>>,
+    /// Shared by all the subscriptions: the hub notifies it after a publish
+    /// to any of their channels.
+    wake: Arc<Notify>,
 }
 
 impl Session {
     fn new(state: Arc<AppState>, grant: Grant) -> Self {
-        let (tx, rx) = mpsc::channel(state.config.send_queue);
         Self {
             conn: state.hub.next_conn_id(),
             grant,
-            subscriptions: HashSet::new(),
-            tx,
-            rx,
-            kick: Arc::new(Notify::new()),
+            subscriptions: Vec::new(),
+            wake: Arc::new(Notify::new()),
             state,
         }
+    }
+
+    /// Reads what the connection's channels hold for it since last time.
+    ///
+    /// Each channel gives up to [`FRAMES_PER_TURN`] frames, so a burst is
+    /// written in one flush without one busy channel holding up the others.
+    /// `Lagged` means the slow-consumer policy is to disconnect and this
+    /// connection has lost frames.
+    fn collect(&mut self) -> Result<Vec<Message>, Lagged> {
+        let mut batch = Vec::new();
+        let mut more = false;
+        for subscription in &mut self.subscriptions {
+            more |= self
+                .state
+                .hub
+                .drain(subscription, FRAMES_PER_TURN, |frame| {
+                    batch.push(Message::Text(frame));
+                })?;
+        }
+        if more {
+            // Come back for the rest after this batch has been written.
+            self.wake.notify_one();
+        }
+        Ok(batch)
+    }
+
+    fn position(&self, channel: &str) -> Option<usize> {
+        self.subscriptions
+            .iter()
+            .position(|subscription| subscription.channel() == channel)
     }
 
     /// Handles one client text frame and returns the frames to send back.
@@ -317,8 +370,13 @@ impl Session {
                 id,
             )];
         }
-        let is_new = !self.subscriptions.contains(&ch);
-        if is_new && self.subscriptions.len() >= self.state.config.max_subscriptions {
+        if let Some(existing) = self.position(&ch) {
+            // Subscribing again changes nothing; frames still waiting for
+            // this connection arrive after the reply as usual.
+            let seq = self.subscriptions[existing].head();
+            return vec![encode(&ServerMsg::SubOk { ch, seq, id })];
+        }
+        if self.subscriptions.len() >= self.state.config.max_subscriptions {
             return vec![error_frame(
                 ErrorCode::LimitExceeded,
                 "too many subscriptions on this connection",
@@ -327,11 +385,8 @@ impl Session {
             )];
         }
 
-        let subscriber = Subscriber {
-            tx: self.tx.clone(),
-            kick: self.kick.clone(),
-        };
-        let subscribed = match self.state.hub.subscribe(&ch, self.conn, subscriber) {
+        let (subscription, subscribed) = match self.state.hub.subscribe(&ch, self.conn, &self.wake)
+        {
             Ok(subscribed) => subscribed,
             Err(HubError::ChannelLimit) => {
                 return vec![error_frame(
@@ -341,33 +396,34 @@ impl Session {
                     id,
                 )];
             }
+            // Ruled out by the check above; nothing to change if not.
+            Err(HubError::AlreadySubscribed) => return Vec::new(),
         };
-        self.subscriptions.insert(ch.clone());
+        self.subscriptions.push(subscription);
 
-        // `sub_ok` and the retained frame are written directly, ahead of
-        // anything already queued, so the client sees them in seq order.
+        // The subscription starts after `seq`, so the retained frame, which
+        // is `seq` itself, goes out here and everything later follows it.
         let mut replies = vec![encode(&ServerMsg::SubOk {
             ch,
             seq: subscribed.seq,
             id,
         })];
-        if !subscribed.already {
-            replies.extend(subscribed.last);
-        }
+        replies.extend(subscribed.last);
         replies
     }
 
     fn unsubscribe(&mut self, ch: String, id: Option<u64>) -> Vec<Frame> {
-        if self.subscriptions.remove(&ch) {
-            self.state.hub.unsubscribe(&ch, self.conn);
+        if let Some(existing) = self.position(&ch) {
+            let subscription = self.subscriptions.swap_remove(existing);
+            self.state.hub.unsubscribe(subscription);
         }
         vec![encode(&ServerMsg::UnsubOk { ch, id })]
     }
 
     /// Drops every subscription held by this connection.
     fn release(&mut self) {
-        for ch in self.subscriptions.drain() {
-            self.state.hub.unsubscribe(&ch, self.conn);
+        for subscription in self.subscriptions.drain(..) {
+            self.state.hub.unsubscribe(subscription);
         }
     }
 }

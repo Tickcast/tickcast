@@ -40,16 +40,25 @@ docker run --rm -v "$PWD":/work -v tickcast-cargo:/usr/local/cargo/registry \
 ## How a message flows
 
 1. `POST /v1/publish` (`http.rs`) or Redis (`redis_ingest.rs`) calls `AppState::publish`.
-2. `Hub::publish` assigns the channel `seq`, encodes the frame **once**, and
-   `try_send`s a cheap clone into each subscriber's bounded queue.
+2. `Hub::publish` assigns the channel `seq`, encodes the frame **once**,
+   appends it to the channel's log (the last `--channel-buffer` frames) and
+   notifies the channel's subscribers. Nothing is queued per subscriber.
 3. Each connection is one task (`ws.rs`) selecting over client frames, its
-   queue, keepalive and shutdown; it batches queued frames into one flush.
+   wake-up `Notify`, keepalive and shutdown. Woken, it calls `Hub::drain` for
+   each of its subscriptions, which reads from the log whatever is past the
+   subscription's cursor, and writes the batch in one flush. A subscriber
+   that fell behind meets the slow-consumer policy there, not at publish.
 
 ## Rules that are easy to break
 
 - The publish path must stay non-blocking: no `.await` and no per-subscriber
-  allocation while a channel entry is locked.
-- Never hold a `DashMap` guard across another call into the same map.
+  allocation, and the channel's log is unlocked before subscribers are woken.
+- Never hold a `DashMap` guard across another call into the same map. A
+  channel's locks are taken in one order: `wakers`, then `log`.
+- The connection task's size is memory per connection. `serve` and `write`
+  in `ws.rs` are plain functions returning `async` blocks, not `async fn`,
+  because an `async fn` stores each argument twice; check the task's size
+  with `-Zprint-type-sizes` on nightly before adding state to them.
 - A change a client can observe is a protocol change: update
   `tickcast-protocol`, `docs/protocol.md`, `CHANGELOG.md` and an e2e test together.
 - No `unsafe` (forbidden by lint), no `unwrap()` outside tests.

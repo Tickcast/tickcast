@@ -35,11 +35,17 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_REDIS_PREFIX", default_value = "tickcast:")]
     pub redis_prefix: String,
 
-    /// Outbound frames buffered per connection before it counts as slow.
-    #[arg(long, env = "TICKCAST_SEND_QUEUE", default_value_t = 256)]
-    pub send_queue: usize,
+    /// Messages a channel keeps for subscribers that have not read them yet.
+    /// A subscriber further behind than this has lost messages.
+    #[arg(long, env = "TICKCAST_CHANNEL_BUFFER", default_value_t = 256)]
+    pub channel_buffer: usize,
 
-    /// What happens to a connection whose send queue is full.
+    /// Seconds a channel keeps a message for subscribers that have not read
+    /// it yet, whatever the buffer's size.
+    #[arg(long, env = "TICKCAST_CHANNEL_BUFFER_SECS", default_value_t = 10)]
+    pub channel_buffer_secs: u64,
+
+    /// What happens to a subscriber that falls behind a channel.
     #[arg(long, env = "TICKCAST_SLOW_CONSUMER", value_enum, default_value_t = SlowConsumer::Drop)]
     pub slow_consumer: SlowConsumer,
 
@@ -89,10 +95,13 @@ pub struct Config {
 /// Command-line spelling of [`SlowConsumerPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SlowConsumer {
-    /// Drop messages the connection cannot keep up with.
+    /// It misses the messages the channel no longer keeps.
     Drop,
-    /// Close the connection.
+    /// Its connection is closed.
     Disconnect,
+    /// It gets only the newest message of the channel whenever several are
+    /// waiting for it.
+    Conflate,
 }
 
 impl Config {
@@ -118,7 +127,14 @@ impl Config {
             self.api_key.as_deref() != Some(""),
             "--api-key (TICKCAST_API_KEY) must not be empty"
         );
-        anyhow::ensure!(self.send_queue > 0, "--send-queue must be at least 1");
+        anyhow::ensure!(
+            self.channel_buffer > 0,
+            "--channel-buffer must be at least 1"
+        );
+        anyhow::ensure!(
+            self.channel_buffer_secs > 0,
+            "--channel-buffer-secs must be at least 1"
+        );
         anyhow::ensure!(
             self.http_header_timeout_secs > 0,
             "--http-header-timeout-secs must be at least 1"
@@ -141,14 +157,25 @@ impl Config {
             .then(|| Duration::from_secs(self.retain_ttl_secs))
     }
 
+    /// How often the hub is tidied: often enough that neither an unread
+    /// message nor an expired retained one outstays its limit by much.
+    pub(crate) fn sweep_period(&self) -> Duration {
+        let buffer = Duration::from_secs(self.channel_buffer_secs);
+        let period = self.retain_ttl().map_or(buffer, |ttl| buffer.min(ttl / 2));
+        period.clamp(Duration::from_secs(1), Duration::from_secs(60))
+    }
+
     pub(crate) fn hub(&self) -> HubConfig {
         HubConfig {
             slow_consumer: match self.slow_consumer {
                 SlowConsumer::Drop => SlowConsumerPolicy::Drop,
                 SlowConsumer::Disconnect => SlowConsumerPolicy::Disconnect,
+                SlowConsumer::Conflate => SlowConsumerPolicy::Conflate,
             },
             retain_last: !self.no_retain,
             retain_ttl: self.retain_ttl(),
+            buffer_frames: self.channel_buffer,
+            buffer_age: Duration::from_secs(self.channel_buffer_secs),
             max_channels: self.max_channels,
         }
     }

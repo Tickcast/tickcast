@@ -18,6 +18,8 @@ pub(crate) struct Setup {
     pub(crate) protocol: String,
     pub(crate) connections: usize,
     pub(crate) channels: usize,
+    /// Channels each connection subscribes to.
+    pub(crate) subscriptions: usize,
     /// Messages per second published to each channel.
     pub(crate) rate: u32,
     pub(crate) duration_s: u64,
@@ -71,8 +73,9 @@ impl Report {
     ) -> Self {
         latencies.sort_unstable();
         // Every subscriber of a channel should see every message accepted
-        // for it; connections are spread evenly over the channels.
-        let expected = published.accepted * subscribed / setup.channels.max(1) as u64;
+        // for it; subscriptions are spread evenly over the channels.
+        let per_channel = subscribed * setup.subscriptions as u64 / setup.channels.max(1) as u64;
+        let expected = published.accepted * per_channel;
         let received = latencies.len() as u64;
         Self {
             subscribed,
@@ -169,6 +172,7 @@ mod tests {
             protocol: "tickcast".to_owned(),
             connections: 4,
             channels,
+            subscriptions: 1,
             rate: 1,
             duration_s: 1,
             payload_bytes: 100,
