@@ -5,21 +5,27 @@
 //! delivery and end-to-end latency. With `--rate 0` it only holds the
 //! connections open, which is how memory per connection is measured.
 //!
+//! Publishing is open-loop: see [`publish`]. Latency is counted from the
+//! time a message was scheduled to be published, not from when it was sent.
+//!
 //! `--protocol` points the same load at other gateways (Centrifugo, or
 //! anything speaking the Pusher protocol) for a like-for-like comparison.
 //!
-//! Latency is the subscriber's clock minus the publisher's clock, so run the
-//! generator on one machine (it does both jobs) or keep clocks in sync.
+//! Latency is the subscriber's clock minus the publisher's clock, and one
+//! process does both jobs, so no clock synchronisation is involved.
 
+mod publish;
 mod report;
 mod target;
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
@@ -27,8 +33,9 @@ use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::report::Report;
-use crate::target::{Payload, Protocol, Target};
+use crate::publish::{Plan, Published};
+use crate::report::{Report, Setup};
+use crate::target::{Protocol, Target};
 
 /// Subscribers hold tens of thousands of sockets; keep each one's buffer small.
 const CLIENT_READ_BUFFER_BYTES: usize = 4096;
@@ -77,6 +84,19 @@ struct Args {
     #[arg(long, default_value_t = 180)]
     ramp_timeout: u64,
 
+    /// Publishes that may be waiting for the server's answer at once. At
+    /// this limit the publisher falls behind its schedule, and says so.
+    #[arg(long, default_value_t = 256)]
+    max_in_flight: usize,
+
+    /// Append the result to this file as one line of JSON.
+    #[arg(long)]
+    record: Option<PathBuf>,
+
+    /// Label stored with a recorded result, as `name=value`. Repeatable.
+    #[arg(long = "tag", value_parser = parse_tag)]
+    tags: Vec<(String, String)>,
+
     /// Connection token, if the server requires one.
     #[arg(long, env = "TICKCAST_TOKEN", hide_env_values = true)]
     token: Option<String>,
@@ -98,7 +118,41 @@ struct Args {
     app_secret: String,
 }
 
+fn parse_tag(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.to_owned(), value.to_owned())),
+        _ => Err("expected name=value".to_owned()),
+    }
+}
+
 impl Args {
+    fn setup(&self) -> Setup {
+        let protocol = self.protocol.to_possible_value();
+        Setup {
+            tags: self.tags.iter().cloned().collect::<BTreeMap<_, _>>(),
+            protocol: protocol
+                .map(|value| value.get_name().to_owned())
+                .unwrap_or_default(),
+            connections: self.connections,
+            channels: self.channels,
+            rate: self.rate,
+            duration_s: self.duration,
+            payload_bytes: self.payload_bytes,
+        }
+    }
+
+    fn plan(&self) -> Plan {
+        Plan {
+            channels: (0..self.channels)
+                .map(|index| self.channel(index))
+                .collect(),
+            rate: self.rate,
+            duration: Duration::from_secs(self.duration),
+            payload_bytes: self.payload_bytes,
+            max_in_flight: self.max_in_flight,
+        }
+    }
+
     fn target(&self) -> Target {
         Target {
             protocol: self.protocol,
@@ -141,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     anyhow::ensure!(args.channels > 0, "--channels must be at least 1");
     anyhow::ensure!(args.connections > 0, "--connections must be at least 1");
+    anyhow::ensure!(args.max_in_flight > 0, "--max-in-flight must be at least 1");
 
     let target = args.target();
     let shared = Arc::new(Shared {
@@ -183,9 +238,16 @@ async fn main() -> anyhow::Result<()> {
             args.duration
         );
         tokio::time::sleep(Duration::from_secs(args.duration)).await;
-        0
+        Published::default()
     } else {
-        let published = publish_load(&args, &shared).await?;
+        println!(
+            "publishing {} msg/s to each of {} channel(s) for {}s",
+            args.rate, args.channels, args.duration
+        );
+        let published = publish::run(&shared.target, &args.plan(), now_micros, |from| {
+            shared.measure_from.store(from, Ordering::Relaxed);
+        })
+        .await?;
         // Let in-flight frames arrive before the subscribers stop.
         tokio::time::sleep(Duration::from_secs(2)).await;
         published
@@ -199,9 +261,16 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Every subscriber of a channel should see every message published to it.
-    let expected = published * ready / args.channels as u64;
-    Report::new(ready, failed, published, expected, latencies).print();
+    let accepted = published.accepted;
+    let report = Report::new(args.setup(), ready, failed, published, latencies);
+    report.print();
+    if let Some(path) = &args.record {
+        report.append_to(path)?;
+    }
+    anyhow::ensure!(
+        args.rate == 0 || accepted > 0,
+        "the server accepted no publish"
+    );
     Ok(())
 }
 
@@ -290,44 +359,4 @@ async fn subscribe(shared: &Shared, channel: &str) -> anyhow::Result<Socket> {
             }
         }
     }
-}
-
-/// Publishes `rate` messages per second to every channel. Returns the number
-/// of accepted publishes.
-async fn publish_load(args: &Args, shared: &Shared) -> anyhow::Result<u64> {
-    let client = reqwest::Client::new();
-    let pad = "x".repeat(args.payload_bytes);
-    let mut tick = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(args.rate)));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(args.duration);
-    let mut published = 0u64;
-
-    println!(
-        "publishing {} msg/s to each of {} channel(s) for {}s",
-        args.rate, args.channels, args.duration
-    );
-    shared.measure_from.store(now_micros(), Ordering::Relaxed);
-    while tokio::time::Instant::now() < deadline {
-        tick.tick().await;
-        for index in 0..args.channels {
-            let payload = Payload {
-                t: now_micros(),
-                pad: pad.clone(),
-            };
-            let response = shared
-                .target
-                .publish(&client, &args.channel(index), &payload)?
-                .send()
-                .await
-                .context("publish request failed")?;
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            // Some Pusher-protocol servers report a failure with HTTP 200 and
-            // an error object in the body.
-            let failed = !status.is_success()
-                || (args.protocol == Protocol::Pusher && body.contains("\"error\""));
-            anyhow::ensure!(!failed, "publish rejected with HTTP {status}: {body}");
-            published += 1;
-        }
-    }
-    Ok(published)
 }

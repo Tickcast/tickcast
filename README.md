@@ -133,23 +133,28 @@ cargo build --release
 
 Raise the open-file limit first (`ulimit -n 200000`).
 
-To point the same load at another gateway, use `--protocol centrifugo` or
-`--protocol pusher`.
+The generator works open-loop: every message is sent at its scheduled time
+and latency is counted from that time, so a server that is slow to accept a
+message cannot hide it. To point the same load at another gateway, use
+`--protocol centrifugo` or `--protocol pusher`. `bench/compare.sh` runs the
+whole comparison in Docker and `bench/report.py` prints its tables.
 
 ### Results
 
-One run on a shared 4 vCPU VPS, each server limited to 1 CPU, all with default
-settings. Method, full tables and caveats are in
+Tickcast from `main` after 0.2.0, on one AMD Ryzen 7 7800X3D workstation:
+each server pinned to one CPU, the generator on four other cores, loopback,
+median of three runs. Method, full tables and caveats are in
 [docs/benchmarks.md](docs/benchmarks.md).
 
-| | Tickcast 0.2.0 | Centrifugo 6.10 | Sockudo 5.2 | Soketi 1.6 |
+| | Tickcast | Centrifugo 6.10.3 | Sockudo 5.2.0 | Soketi 1.6.1 |
 |---|---|---|---|---|
-| Memory per idle connection | 8.6 KB | 32 KB | 153 KB | 3.6 KB |
-| 10,000 subscribers on one channel, deliveries per second | 200,700 (target met) | 52,000 | 46,700 | 48,700 |
-| 100 channels, 500 publishes per second: rate sustained | 99% | 81% | 63% | 44% |
+| Memory per idle connection | 5.2 KB | 35 KB (27 KB tuned) | 236 KB (133 KB tuned) | 3.6 KB |
+| 100 channels, 100,000 deliveries/s: p99 latency | 2.7 ms | 3.1 ms | 3.4 ms | 5.6 ms |
+| One channel, 10,000 subscribers, 200,000 deliveries/s: p99 | 68 ms | 144 ms | 2.0 s | 3.3 s |
+| The same at 800,000 deliveries/s: delivered, p99 | 100%, 89 ms | 100%, 1.1 s | 95%, 26 s | 91%, 38 s |
 
-Soketi holds an idle connection in less memory than Tickcast. These are not
-numbers from dedicated hardware; that run is on the roadmap.
+Soketi holds an idle connection in less memory than Tickcast. This is a
+workstation, not dedicated hardware; that run is on the roadmap.
 
 ## Layout
 

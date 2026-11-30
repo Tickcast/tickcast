@@ -8,6 +8,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `tickcast-bench` publishes open-loop: every publish is sent at its
+  scheduled time whether or not earlier ones were answered, and latency is
+  counted from that scheduled time. Before, it waited for each answer, so a
+  server that was slow to accept a publish was simply offered less load. A
+  run now publishes exactly rate x channels x duration messages, and failed
+  publishes are counted instead of ending the run.
+- `bench/compare.sh` pins the server and the generator to separate CPUs
+  instead of applying a CPU quota, pins the exact image version of every
+  server, runs each test at several rates and several times, and can run the
+  server on a second machine. Results go to a JSON-lines file that the new
+  `bench/report.py` turns into tables.
+
 - A channel's retained last message now expires 24 hours after it was
   published. Before, it was kept until the server restarted, so every channel
   ever published to stayed in memory. `--retain-ttl-secs` changes the time;
@@ -29,6 +41,10 @@ All notable changes to this project are documented here. The format follows
 - `--max-connections`: a limit on open TCP connections. It is off by default.
 - Metrics `tickcast_write_timeouts_total`, `tickcast_retained_expired_total`
   and `tickcast_connections_rejected_total`.
+- `tickcast-bench --record <file>` appends the result as a line of JSON,
+  `--tag name=value` labels it, and `--max-in-flight` bounds the publishes
+  waiting for an answer. The report gains the 99.9th percentile, the publish
+  API's answer time and how far the publisher fell behind its schedule.
 
 ### Fixed
 
