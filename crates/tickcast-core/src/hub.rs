@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dashmap::mapref::one::RefMut;
 use dashmap::DashMap;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::sync::Notify;
@@ -123,6 +124,12 @@ impl<F> Channel<F> {
     }
 }
 
+/// Number of independently locked parts of the channel map. A scan for
+/// expired retained frames locks one part at a time, and publishing to a
+/// channel in that part waits for it, so the parts are kept small: with a
+/// million channels each holds about a thousand.
+const CHANNEL_SHARDS: usize = 1024;
+
 /// Channel registry and fan-out engine.
 ///
 /// `F` is the encoded frame handed to subscribers. It is cloned once per
@@ -138,7 +145,7 @@ impl<F: Clone> Hub<F> {
     /// Creates an empty hub.
     pub fn new(config: HubConfig) -> Self {
         Self {
-            channels: DashMap::new(),
+            channels: DashMap::with_shard_amount(CHANNEL_SHARDS),
             config,
             stats: Stats::default(),
             next_conn: AtomicU64::new(1),
@@ -163,14 +170,25 @@ impl<F: Clone> Hub<F> {
         if let Some(mut existing) = self.channels.get_mut(channel) {
             return Ok(self.attach(&mut existing, conn, subscriber));
         }
-        if self.channels.len() >= self.config.max_channels {
+        if self.channel_count() >= self.config.max_channels {
             return Err(HubError::ChannelLimit);
         }
-        let mut created = self
-            .channels
-            .entry(Arc::from(channel))
-            .or_insert_with(Channel::new);
+        let mut created = self.create(channel);
         Ok(self.attach(&mut created, conn, subscriber))
+    }
+
+    /// Channels currently held. Counted separately because asking the map
+    /// would lock every one of its shards.
+    fn channel_count(&self) -> usize {
+        self.stats.channels.load(Ordering::Relaxed) as usize
+    }
+
+    /// Returns the entry for `channel`, adding it if it is not there yet.
+    fn create(&self, channel: &str) -> RefMut<'_, Arc<str>, Channel<F>> {
+        self.channels.entry(Arc::from(channel)).or_insert_with(|| {
+            self.stats.channels.fetch_add(1, Ordering::Relaxed);
+            Channel::new()
+        })
     }
 
     fn attach(
@@ -215,8 +233,12 @@ impl<F: Clone> Hub<F> {
             self.stats.subscriptions.fetch_sub(1, Ordering::Relaxed);
         }
         if disposable {
-            self.channels
+            let disposed = self
+                .channels
                 .remove_if(channel, |_, entry| entry.is_disposable());
+            if disposed.is_some() {
+                self.stats.channels.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         removed
     }
@@ -232,7 +254,7 @@ impl<F: Clone> Hub<F> {
             Some(entry) => entry,
             None => {
                 let can_retain =
-                    self.config.retain_last && self.channels.len() < self.config.max_channels;
+                    self.config.retain_last && self.channel_count() < self.config.max_channels;
                 if !can_retain {
                     return PublishOutcome {
                         seq: 0,
@@ -241,9 +263,7 @@ impl<F: Clone> Hub<F> {
                         kicked: 0,
                     };
                 }
-                self.channels
-                    .entry(Arc::from(channel))
-                    .or_insert_with(Channel::new)
+                self.create(channel)
             }
         };
 
@@ -308,13 +328,14 @@ impl<F: Clone> Hub<F> {
     /// Returns the number of frames dropped.
     ///
     /// Without this, a channel that was published to once is held until the
-    /// process exits. The scan write-locks one map shard at a time, so call it
-    /// from a blocking thread, not from a task that serves connections.
+    /// process exits. The scan write-locks one map shard at a time, and the
+    /// whole pass takes milliseconds with many channels, so call it from a
+    /// blocking thread, not from a task that serves connections.
     pub fn expire_retained(&self, now: Instant) -> u64 {
         if self.config.retain_ttl.is_none() {
             return 0;
         }
-        let mut expired = 0u64;
+        let (mut expired, mut removed) = (0u64, 0u64);
         self.channels.retain(|_, channel| {
             let stale = channel
                 .last
@@ -324,15 +345,22 @@ impl<F: Clone> Hub<F> {
                 channel.last = None;
                 expired += 1;
             }
-            !channel.is_disposable()
+            let keep = !channel.is_disposable();
+            if !keep {
+                removed += 1;
+            }
+            keep
         });
         Stats::add(&self.stats.retained_expired, expired);
+        if removed > 0 {
+            self.stats.channels.fetch_sub(removed, Ordering::Relaxed);
+        }
         expired
     }
 
     /// Returns the current counters.
     pub fn stats(&self) -> StatsSnapshot {
-        self.stats.snapshot(self.channels.len())
+        self.stats.snapshot()
     }
 }
 

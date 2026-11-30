@@ -32,6 +32,8 @@ pub struct AppState {
     pub(crate) connections: AtomicU64,
     /// Connections closed because the peer stopped taking data.
     pub(crate) write_timeouts: AtomicU64,
+    /// TCP connections closed on accept because of `--max-connections`.
+    pub(crate) rejected: AtomicU64,
     pub(crate) shutdown: watch::Receiver<bool>,
 }
 
@@ -42,6 +44,7 @@ impl AppState {
             auth: Authorizer::new(config.jwt_secret.as_deref()),
             connections: AtomicU64::new(0),
             write_timeouts: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
             shutdown,
             config,
         }

@@ -69,21 +69,35 @@ Error codes: `bad_request`, `invalid_channel`, `forbidden`, `limit_exceeded`.
   means the client was too slow and messages were dropped; with
   `--slow-consumer disconnect` the server instead closes the connection with
   code 1008.
-- **Clients must keep reading.** If a client does not take the frames the
-  server is writing to it within `--write-timeout-secs` (10 seconds by
-  default), the server drops the connection without a close frame. Token
-  expiry, the slow-consumer policy and shutdown also close a connection that
-  is not reading; the close frame is sent only if the client takes it within
-  one second.
+- **Clients must keep reading.** The server buffers up to 128 KB of frames
+  for a connection before writing them to its socket. If the socket takes
+  none of a full buffer for `--write-timeout-secs` (10 seconds by default),
+  the server drops the connection without a close frame. A client that reads
+  slowly but steadily is not dropped; it only falls behind, as described
+  under "At most once". Token expiry, the slow-consumer policy and shutdown
+  also close a connection that is not reading; the close frame is sent only
+  if the client takes it within one second.
+- **WebSocket pings.** The server answers client pings, but a client that
+  sends them without reading the answers is disconnected.
 - **Keepalive.** The server sends a WebSocket ping every `ping_interval_s`
   seconds and closes connections that stay silent for two intervals. Browsers
   answer pings automatically.
 - **Shutdown.** On graceful shutdown the server closes with code 1001;
   clients should reconnect with backoff.
 
+## Connections
+
+The server closes a TCP connection straight after accepting it when
+`--max-connections` are already open. It closes an HTTP connection that has
+not sent a complete request header within `--http-header-timeout-secs`
+(30 seconds by default); that includes a kept-alive connection waiting
+between two requests, so a publisher that reuses connections must be ready
+to reconnect. WebSocket connections are not affected by this timeout.
+
 ## Publishing
 
 `POST /v1/publish`, with `Authorization: Bearer <API key>` when a key is set.
+The key is checked before the body is read.
 
 ```json
 {"channel": "match:123", "data": {"home": 1.85}}

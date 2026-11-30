@@ -18,6 +18,10 @@ axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
 hmac = "0.12"
+# The server drives hyper itself, instead of through `axum::serve`, to set a
+# header read timeout and to count connections. Both are already in the tree.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio", "service"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 jsonwebtoken = "9"
 md-5 = "0.10"

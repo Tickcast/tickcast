@@ -6,6 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -33,6 +34,12 @@ const MAX_CLIENT_FRAME_BYTES: usize = 4096;
 /// grows it, to a little over `MAX_CLIENT_FRAME_BYTES` at most. At 4 KB it
 /// was close to half of an idle connection's memory.
 const CLIENT_READ_BUFFER_BYTES: usize = 256;
+/// Outbound bytes buffered for a connection before they are written to its
+/// socket. A write that cannot empty the buffer is what the write timeout
+/// measures, one buffer at a time.
+const WRITE_BUFFER_BYTES: usize = 128 * 1024;
+/// Room for the `msg` envelope and frame header around a payload.
+const FRAME_OVERHEAD_BYTES: usize = 1024;
 /// How long a closing connection waits for the peer to take the close frame.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -56,7 +63,16 @@ pub(crate) async fn upgrade(
         Ok(grant) => grant,
         Err(error) => return (StatusCode::UNAUTHORIZED, error.to_string()).into_response(),
     };
+    // The library answers WebSocket pings by itself, into the write buffer.
+    // Without a ceiling, a client that sends pings and reads nothing grows
+    // that buffer without limit. A full buffer and one more frame is the most
+    // an honest connection ever holds; at the ceiling further replies are
+    // discarded and the next message closes the connection.
+    let write_buffer_limit =
+        WRITE_BUFFER_BYTES + state.config.max_payload_bytes + FRAME_OVERHEAD_BYTES;
     ws.read_buffer_size(CLIENT_READ_BUFFER_BYTES)
+        .write_buffer_size(WRITE_BUFFER_BYTES)
+        .max_write_buffer_size(write_buffer_limit)
         .max_message_size(MAX_CLIENT_FRAME_BYTES)
         .max_frame_size(MAX_CLIENT_FRAME_BYTES)
         .on_upgrade(move |socket| serve(socket, state, grant))
@@ -194,26 +210,41 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
 /// Sends `messages` in one flush.
 ///
 /// Gives up as soon as the connection has to end for another reason, and
-/// after `limit` if the peer is not taking the data. Either way the socket is
-/// left mid-write and must only be closed afterwards.
+/// when the peer goes `limit` without taking a buffer of data. A peer that
+/// is slow but keeps reading is not cut off, however much is queued for it.
+/// After an error the socket is left mid-write and must only be closed.
 async fn write(
     socket: &mut WebSocket,
     messages: Vec<Message>,
+    mut ended: Pin<&mut impl Future<Output = End>>,
+    limit: Duration,
+) -> Result<(), End> {
+    // Nothing is written once the connection has been told to end.
+    let ended_now = std::future::poll_fn(|cx| Poll::Ready(ended.as_mut().poll(cx))).await;
+    if let Poll::Ready(end) = ended_now {
+        return Err(end);
+    }
+    for message in messages {
+        // Buffers the frame. It waits only if the buffer is full and the
+        // socket is not taking it.
+        step(socket.feed(message), ended.as_mut(), limit).await?;
+    }
+    step(socket.flush(), ended.as_mut(), limit).await
+}
+
+/// Runs one part of a write that should finish at once on a healthy socket.
+async fn step(
+    part: impl Future<Output = Result<(), axum::Error>>,
     ended: Pin<&mut impl Future<Output = End>>,
     limit: Duration,
 ) -> Result<(), End> {
-    let send = async {
-        for message in messages {
-            socket.feed(message).await?;
-        }
-        socket.flush().await
-    };
     tokio::select! {
-        // In this order nothing is written once the connection has been told
-        // to end, and the timer is only reached by a write that is blocked.
+        // In this order a part that does not block costs nothing more: the
+        // other branches are reached only while the socket is not taking data.
         biased;
+        // An error includes a write buffer over its ceiling.
+        done = part => done.map_err(|_| End::PeerGone),
         end = ended => Err(end),
-        sent = send => sent.map_err(|_: axum::Error| End::PeerGone),
         // Boxed so that the timer costs a connection memory only while its
         // write is blocked, not for its whole life.
         () = async { Box::pin(tokio::time::sleep(limit)).await } => Err(End::Stalled),

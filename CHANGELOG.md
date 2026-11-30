@@ -14,19 +14,33 @@ All notable changes to this project are documented here. The format follows
   `0` restores the old behaviour.
 - The read buffer of every connection is 256 bytes instead of 4 KB, which
   lowers memory per connection.
+- An HTTP connection that sends no complete request header for 30 seconds is
+  closed, including an idle kept-alive one. Before, it was kept for ever.
+  `--http-header-timeout-secs` changes the time.
+- The publish API checks the key before it reads the body, so a request with
+  a wrong key and an oversized body now gets 401, not 413.
+- The server refuses to start with an empty `--jwt-secret` or `--api-key`.
 
 ### Added
 
-- `--write-timeout-secs` (default 10): a client that does not take the frames
-  written to it in this time is disconnected.
-- Metrics `tickcast_write_timeouts_total` and
-  `tickcast_retained_expired_total`.
+- `--write-timeout-secs` (default 10): a client that takes none of the data
+  waiting for it in this time is disconnected. A slow client that keeps
+  reading is not.
+- `--max-connections`: a limit on open TCP connections. It is off by default.
+- Metrics `tickcast_write_timeouts_total`, `tickcast_retained_expired_total`
+  and `tickcast_connections_rejected_total`.
 
 ### Fixed
 
 - A client that stopped reading kept its connection indefinitely: token
   expiry, `--slow-consumer disconnect` and shutdown were all ignored while
   the server was blocked writing to it, and nothing ended the blocked write.
+- A client that sent WebSocket pings without reading the answers could grow
+  the server's write buffer without limit. The buffer now has a ceiling and
+  such a connection is closed.
+- Publishing was briefly held up while the server looked through its
+  channels: counting them locked the whole channel map. The map is now split
+  into more parts and keeps its own count.
 
 ## [0.2.0] - 2026-11-29
 

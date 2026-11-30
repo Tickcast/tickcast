@@ -57,6 +57,17 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_RETAIN_TTL_SECS", default_value_t = 86_400)]
     pub retain_ttl_secs: u64,
 
+    /// Maximum open TCP connections, WebSocket and HTTP together. Further
+    /// connections are closed as soon as they are accepted. 0 means no limit
+    /// other than the process's file descriptors.
+    #[arg(long, env = "TICKCAST_MAX_CONNECTIONS", default_value_t = 0)]
+    pub max_connections: usize,
+
+    /// Seconds an HTTP connection may take to send a complete request
+    /// header. It also closes kept-alive connections that stay idle this long.
+    #[arg(long, env = "TICKCAST_HTTP_HEADER_TIMEOUT_SECS", default_value_t = 30)]
+    pub http_header_timeout_secs: u64,
+
     /// Maximum subscriptions per connection.
     #[arg(long, env = "TICKCAST_MAX_SUBSCRIPTIONS", default_value_t = 100)]
     pub max_subscriptions: usize,
@@ -97,7 +108,21 @@ impl Config {
                 "--api-key (TICKCAST_API_KEY) is required; pass --dev to leave publishing open"
             );
         }
+        // An empty secret would be accepted as a real one: tokens signed with
+        // an empty key, or an empty bearer key, would then be valid.
+        anyhow::ensure!(
+            self.jwt_secret.as_deref() != Some(""),
+            "--jwt-secret (TICKCAST_JWT_SECRET) must not be empty"
+        );
+        anyhow::ensure!(
+            self.api_key.as_deref() != Some(""),
+            "--api-key (TICKCAST_API_KEY) must not be empty"
+        );
         anyhow::ensure!(self.send_queue > 0, "--send-queue must be at least 1");
+        anyhow::ensure!(
+            self.http_header_timeout_secs > 0,
+            "--http-header-timeout-secs must be at least 1"
+        );
         anyhow::ensure!(
             self.write_timeout_secs > 0,
             "--write-timeout-secs must be at least 1"
