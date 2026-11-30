@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="272" height="64" viewBox="0 0 272 64" role="img" aria-label="Tickcast">
+  <title>Tickcast</title>
+  <!-- For light backgrounds. The wordmark is drawn as strokes, so no font is needed. -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Mark: the same shapes as logo-mark.svg. -->
+    <g stroke="#FF5A1F" stroke-width="8">
+      <path d="M8 44l8 8 16-16"/>
+      <path d="M32 24a12 12 0 0 1 12 12"/>
+      <path d="M32 12a24 24 0 0 1 24 24"/>
+    </g>
+    <!-- Wordmark: cap height 40, x-height 28, stroke 5.6, scaled to nine tenths. -->
+    <g transform="translate(77 14) scale(.9)" stroke="#0D1117" stroke-width="5.6">
+      <!-- T -->
+      <path d="M6.3 2.8H27.7M17 2.8V37.2"/>
+      <!-- i -->
+      <path d="M36.8 14.8V37.2"/>
+      <circle cx="36.8" cy="3.5" r="3.5" fill="#0D1117" stroke="none"/>
+      <!-- c -->
+      <path d="M68.8 18.5A11.2 11.2 0 1 0 68.8 33.5"/>
+      <!-- k -->
+      <path d="M80.3 2.8V37.2M94.9 14.8 80.3 29.4M86.4 23.3 96.1 37.2"/>
+      <!-- c -->
+      <path d="M124.8 18.5A11.2 11.2 0 1 0 124.8 33.5"/>
+      <!-- a -->
+      <circle cx="146" cy="26" r="11.2"/>
+      <path d="M157.2 14.8V37.2"/>
+      <!-- s -->
+      <path d="M183.6 16.9A8 5.6 0 1 0 177.3 26 8 5.6 0 1 1 171 35"/>
+      <!-- t -->
+      <path d="M200.6 6.2V30.2A7 7 0 0 0 207.6 37.2H210M194.8 14.8H209"/>
+    </g>
+  </g>
+</svg>
