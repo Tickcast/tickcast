@@ -8,6 +8,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use tickcast_core::Resume;
 use tickcast_protocol::{validate_channel, ClientMsg, ErrorCode, ServerMsg};
 
 use crate::http::bearer;
@@ -49,7 +50,19 @@ pub(crate) fn hello(session: &Session) -> Frame {
 /// Handles one client text frame and returns the frames to send back.
 pub(crate) fn handle(session: &mut Session, text: &str) -> Vec<Frame> {
     match serde_json::from_str::<ClientMsg>(text) {
-        Ok(ClientMsg::Sub { ch, id }) => subscribe(session, ch, id),
+        Ok(ClientMsg::Sub {
+            ch,
+            id,
+            since,
+            epoch,
+        }) => {
+            // Without the epoch a sequence number says nothing, so `since`
+            // alone asks for no more than an ordinary subscription.
+            let resume = since
+                .zip(epoch)
+                .map(|(since, epoch)| Resume { epoch, since });
+            subscribe(session, ch, id, resume)
+        }
         Ok(ClientMsg::Unsub { ch, id }) => {
             session.leave(&ch);
             vec![encode(&ServerMsg::UnsubOk { ch, id })]
@@ -74,7 +87,12 @@ pub(crate) fn binary_refused() -> Frame {
     )
 }
 
-fn subscribe(session: &mut Session, ch: String, id: Option<u64>) -> Vec<Frame> {
+fn subscribe(
+    session: &mut Session,
+    ch: String,
+    id: Option<u64>,
+    resume: Option<Resume>,
+) -> Vec<Frame> {
     if let Err(invalid) = validate_channel(&ch) {
         return vec![error(
             ErrorCode::InvalidChannel,
@@ -95,7 +113,7 @@ fn subscribe(session: &mut Session, ch: String, id: Option<u64>) -> Vec<Frame> {
             id,
         )];
     }
-    let joined = match session.join(&ch, session.state.config.max_channels) {
+    let joined = match session.join(&ch, session.state.config.max_channels, resume) {
         Ok(joined) => joined,
         Err(refused) => {
             let msg = match refused {
@@ -105,10 +123,14 @@ fn subscribe(session: &mut Session, ch: String, id: Option<u64>) -> Vec<Frame> {
             return vec![error(ErrorCode::LimitExceeded, msg, Some(ch), id)];
         }
     };
-    // `sub_ok`, then the retained message, which is `seq` itself.
+    // `sub_ok`, then the retained message, which is `seq` itself. A client
+    // that resumed gets neither here: what it missed, the newest included,
+    // comes through the connection's normal path, in order.
     let mut replies = vec![encode(&ServerMsg::SubOk {
         ch,
         seq: joined.seq,
+        epoch: joined.epoch,
+        recovered: resume.map(|_| joined.recovered),
         id,
     })];
     replies.extend(joined.last);

@@ -39,6 +39,7 @@ Claims:
 | Frame | Meaning |
 |---|---|
 | `{"op":"sub","ch":"<channel>","id":1}` | Subscribe. `id` is optional and echoed in the reply. |
+| `{"op":"sub","ch":"<channel>","since":17,"epoch":9001}` | Subscribe and ask for the messages after `since`; see [Recovery](#recovery). |
 | `{"op":"unsub","ch":"<channel>","id":2}` | Unsubscribe. |
 | `{"op":"ping"}` | Keepalive; the server replies `{"op":"pong"}`. |
 
@@ -47,7 +48,7 @@ Claims:
 | Frame | Meaning |
 |---|---|
 | `{"op":"hello","sid":42,"v":1,"ping_interval_s":25}` | First frame on every connection. |
-| `{"op":"sub_ok","ch":"...","seq":17,"id":1}` | Subscribed. `seq` is the channel's latest sequence number. |
+| `{"op":"sub_ok","ch":"...","seq":17,"epoch":9001,"id":1}` | Subscribed. `seq` is the channel's latest sequence number and `epoch` identifies the run of numbers it belongs to. `recovered` is present when the `sub` carried `since`. |
 | `{"op":"unsub_ok","ch":"...","id":2}` | Unsubscribed. |
 | `{"op":"msg","ch":"...","seq":18,"data":<json>}` | A published message. `data` is byte-for-byte what was published. |
 | `{"op":"pong"}` | Reply to `ping`. |
@@ -59,7 +60,10 @@ Error codes: `bad_request`, `invalid_channel`, `forbidden`, `limit_exceeded`.
 
 - **Ordering.** Messages on one channel arrive in `seq` order. `seq` starts
   at 1 and increases by one per message for as long as the server keeps the
-  channel in memory. It resets when the server restarts.
+  channel in memory. It starts over when the server restarts or forgets a
+  channel nobody was using, and the channel's `epoch` changes with it: two
+  sequence numbers can only be compared under the same epoch. An epoch is a
+  positive integer below 2^53.
 - **Last value.** Unless the server runs with `--no-retain`, a new subscriber
   receives `sub_ok` followed by the channel's most recent `msg`, if there is
   one. The message is kept for `--retain-ttl-secs` (24 hours by default)
@@ -95,6 +99,40 @@ Error codes: `bad_request`, `invalid_channel`, `forbidden`, `limit_exceeded`.
   answer pings automatically.
 - **Shutdown.** On graceful shutdown the server closes with code 1001;
   clients should reconnect with backoff.
+
+## Recovery
+
+A client that was subscribed before can get what it missed, by saying where
+it stopped:
+
+```json
+{"op": "sub", "ch": "match:123", "since": 17, "epoch": 9001}
+```
+
+`since` is the `seq` of the last message it received and `epoch` is from the
+`sub_ok` of that subscription. Both are needed; `since` alone is ignored.
+
+- If the epoch is still the channel's and the channel still holds every
+  message after `since`, the answer is `sub_ok` with `"recovered": true`,
+  followed by those messages in order. Nothing is repeated: not the last
+  value either, which the client already has or is about to get in turn.
+- Otherwise the answer is `sub_ok` with `"recovered": false`, followed by the
+  channel's last value as for a new subscription. The client has missed
+  messages and should treat it as a gap.
+
+What a channel holds is what `--channel-buffer` and `--channel-buffer-secs`
+keep, so recovery covers a reconnect of a few seconds, not an hour offline.
+A channel with no subscribers keeps only its last message, so a client that
+was a channel's only subscriber cannot recover unless the server runs with
+`--buffer-idle-channels`, which keeps every channel's buffer at the cost of
+memory. Nothing is recovered across a server restart.
+
+With `--slow-consumer conflate` a recovering client gets the newest of the
+messages it missed, like any client that is behind.
+
+Recovery is not tied to having been connected: any client allowed to
+subscribe to a channel can ask for the messages the channel still holds, so
+a token grants the channel's last few seconds as well as what comes next.
 
 ## Connections
 
