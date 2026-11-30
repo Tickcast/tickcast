@@ -1,6 +1,7 @@
 //! End-to-end tests: a real server on an ephemeral port, real WebSocket
 //! clients and real HTTP publishes.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,6 +82,76 @@ async fn publish(
         request = request.bearer_auth(key);
     }
     request.send().await.expect("publish request completes")
+}
+
+/// Repeats `check` until it returns `true`. Every attempt is a real round
+/// trip to the server, so this waits for the server without sleeping.
+async fn until<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let repeated = async { while !check().await {} };
+    if tokio::time::timeout(Duration::from_secs(30), repeated)
+        .await
+        .is_err()
+    {
+        panic!("timed out waiting until {what}");
+    }
+}
+
+/// Current value of one series on `/metrics`.
+async fn metric(http: &reqwest::Client, addr: SocketAddr, name: &str) -> u64 {
+    let body = http
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .expect("metrics responds")
+        .text()
+        .await
+        .expect("metrics body");
+    body.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or_else(|| panic!("no metric {name}"))
+}
+
+/// Publishes `data` over a kept-alive connection and returns the outcome.
+async fn publish_outcome(
+    http: &reqwest::Client,
+    addr: SocketAddr,
+    key: Option<&str>,
+    channel: &str,
+    data: &serde_json::Value,
+) -> serde_json::Value {
+    let mut request = http
+        .post(format!("http://{addr}/v1/publish"))
+        .json(&json!({"channel": channel, "data": data}));
+    if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.expect("publish request completes");
+    assert_eq!(response.status(), 200);
+    response.json().await.expect("json body")
+}
+
+/// A payload large enough that a few dozen of them fill the socket buffers
+/// of a client that is not reading.
+fn bulky() -> serde_json::Value {
+    json!("x".repeat(60_000))
+}
+
+/// Subscribes a client to `channel` and then never reads from it again.
+/// The returned client must be kept alive: dropping it closes the socket.
+async fn subscribe_then_stop_reading(
+    addr: SocketAddr,
+    token: Option<&str>,
+    channel: &str,
+) -> Client {
+    let mut client = connect(addr, token).await;
+    assert_eq!(next_frame(&mut client).await.op, "hello");
+    send(&mut client, json!({"op": "sub", "ch": channel})).await;
+    assert_eq!(next_frame(&mut client).await.op, "sub_ok");
+    client
 }
 
 fn token(channels: Option<&[&str]>, ttl_secs: i64) -> String {
@@ -291,4 +362,132 @@ async fn metrics_and_health_endpoints_respond() {
 async fn refuses_to_start_without_secrets_unless_dev() {
     let config = Config::parse_from(["tickcast", "--listen", "127.0.0.1:0"]);
     assert!(Server::bind(config).await.is_err());
+}
+
+#[tokio::test]
+async fn client_that_stops_reading_is_closed_after_the_write_timeout() {
+    let server = start(&["--dev", "--send-queue", "4", "--write-timeout-secs", "1"]).await;
+    let http = reqwest::Client::new();
+    let _stalled = subscribe_then_stop_reading(server.addr, None, "odds").await;
+
+    // The socket buffers fill up, the server gets stuck writing to the
+    // client, and only the write timeout can end that.
+    let payload = bulky();
+    until("the stalled client is disconnected", || async {
+        let outcome = publish_outcome(&http, server.addr, None, "odds", &payload).await;
+        outcome["delivered"] == 0 && outcome["dropped"] == 0
+    })
+    .await;
+    assert_eq!(
+        metric(&http, server.addr, "tickcast_write_timeouts_total").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn disconnect_policy_closes_a_client_that_is_not_reading() {
+    let server = start(&[
+        "--dev",
+        "--send-queue",
+        "4",
+        "--slow-consumer",
+        "disconnect",
+        // Long enough that only the slow-consumer policy can close it.
+        "--write-timeout-secs",
+        "600",
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let _stalled = subscribe_then_stop_reading(server.addr, None, "odds").await;
+
+    let payload = bulky();
+    until("the stalled client is evicted from the channel", || async {
+        publish_outcome(&http, server.addr, None, "odds", &payload).await["delivered"] == 0
+    })
+    .await;
+
+    until("its connection is closed", || async {
+        metric(&http, server.addr, "tickcast_connections").await == 0
+    })
+    .await;
+    assert_eq!(
+        metric(
+            &http,
+            server.addr,
+            "tickcast_slow_consumers_disconnected_total"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        metric(&http, server.addr, "tickcast_write_timeouts_total").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn token_expiry_closes_a_client_that_is_not_reading() {
+    let server = start(&[
+        "--jwt-secret",
+        SECRET,
+        "--api-key",
+        API_KEY,
+        "--send-queue",
+        "4",
+        "--write-timeout-secs",
+        "600",
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    // The token must outlive the time it takes to get the server stuck.
+    let _stalled = subscribe_then_stop_reading(server.addr, Some(&token(None, 5)), "odds").await;
+
+    let payload = bulky();
+    until("the stalled client's queue overflows", || async {
+        publish_outcome(&http, server.addr, Some(API_KEY), "odds", &payload).await["dropped"] == 1
+    })
+    .await;
+
+    until("its connection is closed", || async {
+        metric(&http, server.addr, "tickcast_connections").await == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn retained_message_expires_after_its_ttl() {
+    let server = start(&["--dev", "--retain-ttl-secs", "1"]).await;
+    let http = reqwest::Client::new();
+    publish_outcome(&http, server.addr, None, "match:1", &json!({"home": 1.85})).await;
+
+    let mut client = connect(server.addr, None).await;
+    assert_eq!(next_frame(&mut client).await.op, "hello");
+
+    // Subscribes, reports whether the retained message came with `sub_ok`,
+    // and unsubscribes again.
+    let mut retained = Vec::new();
+    loop {
+        send(&mut client, json!({"op": "sub", "ch": "match:1"})).await;
+        send(&mut client, json!({"op": "unsub", "ch": "match:1"})).await;
+        let sub_ok = next_frame(&mut client).await;
+        assert_eq!((sub_ok.op.as_str(), sub_ok.seq), ("sub_ok", Some(1)));
+        let after = next_frame(&mut client).await;
+        if after.op == "unsub_ok" {
+            break;
+        }
+        assert_eq!((after.op.as_str(), after.seq), ("msg", Some(1)));
+        assert_eq!(next_frame(&mut client).await.op, "unsub_ok");
+        retained.push(after);
+    }
+    assert!(!retained.is_empty(), "the message is retained at first");
+
+    // With nothing retained and nobody subscribed, the channel is freed.
+    until("the idle channel is freed", || async {
+        metric(&http, server.addr, "tickcast_channels").await == 0
+    })
+    .await;
+    assert_eq!(
+        metric(&http, server.addr, "tickcast_retained_expired_total").await,
+        1
+    );
 }

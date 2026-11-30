@@ -2,6 +2,8 @@
 //! outbound fan-out, keepalive and shutdown.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +28,13 @@ use crate::state::{encode, AppState, Frame};
 const PROTOCOL_VERSION: u32 = 1;
 /// Client frames are tiny control messages; anything larger is abuse.
 const MAX_CLIENT_FRAME_BYTES: usize = 4096;
+/// Read buffer allocated for every connection. It is enough for a `sub` or
+/// `unsub` frame with a channel name of ordinary length; a larger frame
+/// grows it, to a little over `MAX_CLIENT_FRAME_BYTES` at most. At 4 KB it
+/// was close to half of an idle connection's memory.
+const CLIENT_READ_BUFFER_BYTES: usize = 256;
+/// How long a closing connection waits for the peer to take the close frame.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 const CLOSE_GOING_AWAY: u16 = 1001;
 const CLOSE_POLICY_VIOLATION: u16 = 1008;
@@ -47,9 +56,7 @@ pub(crate) async fn upgrade(
         Ok(grant) => grant,
         Err(error) => return (StatusCode::UNAUTHORIZED, error.to_string()).into_response(),
     };
-    // Clients only send small control frames, so a small read buffer keeps
-    // memory per connection low.
-    ws.read_buffer_size(MAX_CLIENT_FRAME_BYTES)
+    ws.read_buffer_size(CLIENT_READ_BUFFER_BYTES)
         .max_message_size(MAX_CLIENT_FRAME_BYTES)
         .max_frame_size(MAX_CLIENT_FRAME_BYTES)
         .on_upgrade(move |socket| serve(socket, state, grant))
@@ -61,6 +68,8 @@ enum End {
     PeerGone,
     /// The peer stopped answering pings.
     TimedOut,
+    /// The peer did not take outbound data within the write timeout.
+    Stalled,
     /// The hub evicted this connection as a slow consumer.
     SlowConsumer,
     /// The connection's token reached its expiry time.
@@ -80,15 +89,20 @@ async fn serve(mut socket: WebSocket, state: Arc<AppState>, grant: Grant) {
         End::SlowConsumer => Some((CLOSE_POLICY_VIOLATION, "slow consumer")),
         End::TokenExpired => Some((CLOSE_POLICY_VIOLATION, "token expired")),
         End::Shutdown => Some((CLOSE_GOING_AWAY, "server shutting down")),
-        End::PeerGone | End::TimedOut => None,
+        // Nothing more can be written to a peer that is gone or not reading.
+        End::PeerGone | End::TimedOut | End::Stalled => None,
     };
     if let Some((code, reason)) = close {
         let frame = CloseFrame {
             code,
             reason: reason.into(),
         };
-        // The peer may already be gone; nothing useful to do on failure.
-        let _ = socket.send(Message::Close(Some(frame))).await;
+        // The peer may be gone or not reading, so this must not wait for it;
+        // nothing useful to do on failure either.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.send(Message::Close(Some(frame)))).await;
+    }
+    if matches!(end, End::Stalled) {
+        state.write_timeouts.fetch_add(1, Ordering::Relaxed);
     }
 
     session.release();
@@ -101,31 +115,48 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
     let period = Duration::from_secs(state.config.ping_interval_secs);
     let mut ping = interval_at(Instant::now() + period, period);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut shutdown = state.shutdown.clone();
-    let kick = session.kick.clone();
+    let write_timeout = Duration::from_secs(state.config.write_timeout_secs);
     let mut alive = true;
 
+    // Events that end the connection whatever it is doing. The loop below
+    // waits for them, and so does every write: a peer that stops reading
+    // must not be able to keep its connection by blocking the writer.
+    let mut shutdown = state.shutdown.clone();
+    let kick = session.kick.clone();
     // A connection must not outlive the token that authorized it.
     let token_ttl = session.grant.expires_in();
-    let token_expired = async move {
-        match token_ttl {
-            Some(ttl) => tokio::time::sleep(ttl).await,
-            None => std::future::pending().await,
+    let ended = async move {
+        let token_expired = async {
+            match token_ttl {
+                Some(ttl) => tokio::time::sleep(ttl).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = kick.notified() => End::SlowConsumer,
+            () = token_expired => End::TokenExpired,
+            _ = shutdown.changed() => End::Shutdown,
         }
     };
-    tokio::pin!(token_expired);
+    tokio::pin!(ended);
 
     let hello = encode(&ServerMsg::Hello {
         sid: session.conn.get(),
         v: PROTOCOL_VERSION,
         ping_interval_s: state.config.ping_interval_secs,
     });
-    if socket.send(Message::Text(hello)).await.is_err() {
-        return End::PeerGone;
-    }
-
+    // One write call site for everything, the greeting included: each one
+    // would add its own state to the memory every connection holds.
+    let mut outbound = vec![Message::Text(hello)];
     loop {
-        tokio::select! {
+        if !outbound.is_empty() {
+            if let Err(end) = write(socket, outbound, ended.as_mut(), write_timeout).await {
+                return end;
+            }
+        }
+        outbound = tokio::select! {
+            end = &mut ended => return end,
             incoming = socket.recv() => {
                 alive = true;
                 let replies = match incoming {
@@ -136,44 +167,57 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
                         None,
                         None,
                     )],
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => Vec::new(),
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return End::PeerGone,
                 };
-                if send_all(socket, replies).await.is_err() {
-                    return End::PeerGone;
-                }
+                replies.into_iter().map(Message::Text).collect()
             }
             Some(frame) = session.rx.recv() => {
                 // Drain whatever is already queued so a burst costs one flush.
-                let mut batch = vec![frame];
+                let mut batch = vec![Message::Text(frame)];
                 while let Ok(next) = session.rx.try_recv() {
-                    batch.push(next);
+                    batch.push(Message::Text(next));
                 }
-                if send_all(socket, batch).await.is_err() {
-                    return End::PeerGone;
-                }
+                batch
             }
-            _ = kick.notified() => return End::SlowConsumer,
-            () = &mut token_expired => return End::TokenExpired,
             _ = ping.tick() => {
                 if !alive {
                     return End::TimedOut;
                 }
                 alive = false;
-                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
-                    return End::PeerGone;
-                }
+                vec![Message::Ping(Bytes::new())]
             }
-            _ = shutdown.changed() => return End::Shutdown,
-        }
+        };
     }
 }
 
-async fn send_all(socket: &mut WebSocket, frames: Vec<Frame>) -> Result<(), axum::Error> {
-    for frame in frames {
-        socket.feed(Message::Text(frame)).await?;
+/// Sends `messages` in one flush.
+///
+/// Gives up as soon as the connection has to end for another reason, and
+/// after `limit` if the peer is not taking the data. Either way the socket is
+/// left mid-write and must only be closed afterwards.
+async fn write(
+    socket: &mut WebSocket,
+    messages: Vec<Message>,
+    ended: Pin<&mut impl Future<Output = End>>,
+    limit: Duration,
+) -> Result<(), End> {
+    let send = async {
+        for message in messages {
+            socket.feed(message).await?;
+        }
+        socket.flush().await
+    };
+    tokio::select! {
+        // In this order nothing is written once the connection has been told
+        // to end, and the timer is only reached by a write that is blocked.
+        biased;
+        end = ended => Err(end),
+        sent = send => sent.map_err(|_: axum::Error| End::PeerGone),
+        // Boxed so that the timer costs a connection memory only while its
+        // write is blocked, not for its whole life.
+        () = async { Box::pin(tokio::time::sleep(limit)).await } => Err(End::Stalled),
     }
-    socket.flush().await
 }
 
 fn error_frame(code: ErrorCode, msg: &str, ch: Option<String>, id: Option<u64>) -> Frame {

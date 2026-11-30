@@ -1,6 +1,7 @@
 //! Command-line and environment configuration.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use tickcast_core::{HubConfig, SlowConsumerPolicy};
@@ -42,9 +43,19 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_SLOW_CONSUMER", value_enum, default_value_t = SlowConsumer::Drop)]
     pub slow_consumer: SlowConsumer,
 
+    /// Seconds a connection may take to accept one batch of outbound frames.
+    /// A client that stops reading is closed after this long.
+    #[arg(long, env = "TICKCAST_WRITE_TIMEOUT_SECS", default_value_t = 10)]
+    pub write_timeout_secs: u64,
+
     /// Do not keep the last message of each channel for new subscribers.
     #[arg(long, env = "TICKCAST_NO_RETAIN")]
     pub no_retain: bool,
+
+    /// Seconds a channel's last message is kept after it was published.
+    /// 0 keeps it until the next publish or a restart.
+    #[arg(long, env = "TICKCAST_RETAIN_TTL_SECS", default_value_t = 86_400)]
+    pub retain_ttl_secs: u64,
 
     /// Maximum subscriptions per connection.
     #[arg(long, env = "TICKCAST_MAX_SUBSCRIPTIONS", default_value_t = 100)]
@@ -88,10 +99,21 @@ impl Config {
         }
         anyhow::ensure!(self.send_queue > 0, "--send-queue must be at least 1");
         anyhow::ensure!(
+            self.write_timeout_secs > 0,
+            "--write-timeout-secs must be at least 1"
+        );
+        anyhow::ensure!(
             self.ping_interval_secs > 0,
             "--ping-interval-secs must be at least 1"
         );
         Ok(())
+    }
+
+    /// How long retained messages live; `None` if they never expire or
+    /// retention is off.
+    pub(crate) fn retain_ttl(&self) -> Option<Duration> {
+        (!self.no_retain && self.retain_ttl_secs > 0)
+            .then(|| Duration::from_secs(self.retain_ttl_secs))
     }
 
     pub(crate) fn hub(&self) -> HubConfig {
@@ -101,6 +123,7 @@ impl Config {
                 SlowConsumer::Disconnect => SlowConsumerPolicy::Disconnect,
             },
             retain_last: !self.no_retain,
+            retain_ttl: self.retain_ttl(),
             max_channels: self.max_channels,
         }
     }

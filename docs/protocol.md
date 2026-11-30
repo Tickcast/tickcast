@@ -61,11 +61,20 @@ Error codes: `bad_request`, `invalid_channel`, `forbidden`, `limit_exceeded`.
   channel in memory. It resets when the server restarts.
 - **Last value.** Unless the server runs with `--no-retain`, a new subscriber
   receives `sub_ok` followed by the channel's most recent `msg`, if there is
-  one.
+  one. The message is kept for `--retain-ttl-secs` (24 hours by default)
+  after it was published; later subscribers get `sub_ok` alone. A channel
+  with no subscribers and no kept message is forgotten, and its `seq` starts
+  again at 1.
 - **At most once.** A message is delivered at most once. A gap in `seq`
   means the client was too slow and messages were dropped; with
   `--slow-consumer disconnect` the server instead closes the connection with
   code 1008.
+- **Clients must keep reading.** If a client does not take the frames the
+  server is writing to it within `--write-timeout-secs` (10 seconds by
+  default), the server drops the connection without a close frame. Token
+  expiry, the slow-consumer policy and shutdown also close a connection that
+  is not reading; the close frame is sent only if the client takes it within
+  one second.
 - **Keepalive.** The server sends a WebSocket ping every `ping_interval_s`
   seconds and closes connections that stay silent for two intervals. Browsers
   answer pings automatically.

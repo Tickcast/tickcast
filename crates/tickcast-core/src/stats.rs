@@ -8,6 +8,7 @@ pub(crate) struct Stats {
     pub(crate) delivered: AtomicU64,
     pub(crate) dropped: AtomicU64,
     pub(crate) kicked: AtomicU64,
+    pub(crate) retained_expired: AtomicU64,
 }
 
 impl Stats {
@@ -25,6 +26,7 @@ impl Stats {
             delivered: self.delivered.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
             kicked: self.kicked.load(Ordering::Relaxed),
+            retained_expired: self.retained_expired.load(Ordering::Relaxed),
         }
     }
 }
@@ -44,4 +46,6 @@ pub struct StatsSnapshot {
     pub dropped: u64,
     /// Subscribers disconnected for being too slow.
     pub kicked: u64,
+    /// Retained frames dropped because they outlived the retention TTL.
+    pub retained_expired: u64,
 }
