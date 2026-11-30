@@ -3,6 +3,7 @@
 //! The binary in `main.rs` is a thin wrapper around [`Server`]; the library
 //! form exists so the server can be embedded and tested in-process.
 
+mod accept;
 mod auth;
 pub mod config;
 mod http;
@@ -16,7 +17,6 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -87,18 +87,14 @@ impl Server {
         }
 
         tracing::info!(addr = %listener.local_addr()?, "tickcast listening");
-        let listener = listener.tap_io(|tcp| {
-            // Small realtime frames should not wait for Nagle's algorithm.
-            let _ = tcp.set_nodelay(true);
-        });
-        axum::serve(listener, http::router(state))
-            .with_graceful_shutdown(async move {
-                shutdown.await;
-                tracing::info!("shutting down");
-                // Wakes every connection task so the server can drain.
-                let _ = shutdown_tx.send(true);
-            })
-            .await?;
+        let router = http::router(state.clone());
+        let stop = async move {
+            shutdown.await;
+            tracing::info!("shutting down");
+            // Wakes every connection task so the server can drain.
+            let _ = shutdown_tx.send(true);
+        };
+        accept::run(listener, router, state, stop).await;
         Ok(())
     }
 }

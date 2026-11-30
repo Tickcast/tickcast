@@ -11,10 +11,11 @@ use jsonwebtoken::{encode, EncodingKey, Header};
 use serde_json::json;
 use tickcast_protocol::{ErrorCode, ServerFrame};
 use tickcast_server::{Config, Server};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{client_async, connect_async, MaybeTlsStream, WebSocketStream};
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -140,6 +141,25 @@ fn bulky() -> serde_json::Value {
     json!("x".repeat(60_000))
 }
 
+/// Connects with a small socket receive buffer. A client like this that
+/// stops reading blocks the server's writes after a few frames on any
+/// machine, however large the kernel's default buffers are.
+async fn connect_with_small_buffer(addr: SocketAddr, token: Option<&str>) -> Client {
+    let socket = TcpSocket::new_v4().expect("socket opens");
+    socket
+        .set_recv_buffer_size(32 * 1024)
+        .expect("receive buffer is set");
+    let stream = socket.connect(addr).await.expect("tcp connects");
+    let query = token.map(|t| format!("?token={t}")).unwrap_or_default();
+    let (client, _) = client_async(
+        format!("ws://{addr}/v1/ws{query}"),
+        MaybeTlsStream::Plain(stream),
+    )
+    .await
+    .expect("websocket connects");
+    client
+}
+
 /// Subscribes a client to `channel` and then never reads from it again.
 /// The returned client must be kept alive: dropping it closes the socket.
 async fn subscribe_then_stop_reading(
@@ -147,7 +167,7 @@ async fn subscribe_then_stop_reading(
     token: Option<&str>,
     channel: &str,
 ) -> Client {
-    let mut client = connect(addr, token).await;
+    let mut client = connect_with_small_buffer(addr, token).await;
     assert_eq!(next_frame(&mut client).await.op, "hello");
     send(&mut client, json!({"op": "sub", "ch": channel})).await;
     assert_eq!(next_frame(&mut client).await.op, "sub_ok");
@@ -463,23 +483,24 @@ async fn retained_message_expires_after_its_ttl() {
     let mut client = connect(server.addr, None).await;
     assert_eq!(next_frame(&mut client).await.op, "hello");
 
-    // Subscribes, reports whether the retained message came with `sub_ok`,
-    // and unsubscribes again.
-    let mut retained = Vec::new();
+    // Subscribes and unsubscribes until `sub_ok` comes without the retained
+    // message. That the message is retained before then is covered by
+    // `published_message_reaches_subscriber_and_is_retained`; it is not
+    // asserted here because a slow machine may get here after the TTL.
     loop {
         send(&mut client, json!({"op": "sub", "ch": "match:1"})).await;
         send(&mut client, json!({"op": "unsub", "ch": "match:1"})).await;
         let sub_ok = next_frame(&mut client).await;
-        assert_eq!((sub_ok.op.as_str(), sub_ok.seq), ("sub_ok", Some(1)));
+        assert_eq!(sub_ok.op, "sub_ok");
         let after = next_frame(&mut client).await;
         if after.op == "unsub_ok" {
+            // Expired. `seq` is 1, or 0 if the channel was already freed.
             break;
         }
+        assert_eq!(sub_ok.seq, Some(1));
         assert_eq!((after.op.as_str(), after.seq), ("msg", Some(1)));
         assert_eq!(next_frame(&mut client).await.op, "unsub_ok");
-        retained.push(after);
     }
-    assert!(!retained.is_empty(), "the message is retained at first");
 
     // With nothing retained and nobody subscribed, the channel is freed.
     until("the idle channel is freed", || async {
@@ -490,4 +511,162 @@ async fn retained_message_expires_after_its_ttl() {
         metric(&http, server.addr, "tickcast_retained_expired_total").await,
         1
     );
+}
+
+#[tokio::test]
+async fn slow_reader_that_keeps_reading_is_not_disconnected() {
+    const FRAMES: u64 = 250;
+    let server = start(&["--dev", "--send-queue", "256", "--write-timeout-secs", "1"]).await;
+    let http = reqwest::Client::new();
+    let mut client = connect_with_small_buffer(server.addr, None).await;
+    assert_eq!(next_frame(&mut client).await.op, "hello");
+    send(&mut client, json!({"op": "sub", "ch": "odds"})).await;
+    assert_eq!(next_frame(&mut client).await.op, "sub_ok");
+
+    // 15 MB arrives much faster than the client reads it, and it is more
+    // than the socket buffers hold, so most of it waits in the server.
+    let payload = bulky();
+    let publisher = async {
+        for _ in 0..FRAMES {
+            let outcome = publish_outcome(&http, server.addr, None, "odds", &payload).await;
+            assert_eq!(outcome["delivered"], 1);
+        }
+    };
+    // The pause is the slow client, not a wait for the server. Reading
+    // everything takes several write timeouts, but the client never stops.
+    let reader = async {
+        for seq in 1..=FRAMES {
+            let frame = next_frame(&mut client).await;
+            assert_eq!((frame.op.as_str(), frame.seq), ("msg", Some(seq)));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::join!(publisher, reader);
+
+    assert_eq!(
+        metric(&http, server.addr, "tickcast_write_timeouts_total").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn ping_flood_from_a_client_that_is_not_reading_is_cut_off() {
+    let server = start(&[
+        "--dev",
+        // Long enough that only the write buffer ceiling can close it.
+        "--write-timeout-secs",
+        "600",
+    ])
+    .await;
+    let http = reqwest::Client::new();
+    let mut flooder = subscribe_then_stop_reading(server.addr, None, "odds").await;
+
+    // The server answers every ping. The answers fill the socket first and
+    // then the server's write buffer, up to its ceiling.
+    let ping = Message::Ping(vec![0u8; 125].into());
+    for _ in 0..64 {
+        for _ in 0..1000 {
+            flooder.feed(ping.clone()).await.expect("ping is queued");
+        }
+        flooder.flush().await.expect("pings are sent");
+    }
+
+    // A message no longer fits, so the connection is closed, not kept with
+    // megabytes of answers waiting.
+    publish_outcome(&http, server.addr, None, "odds", &bulky()).await;
+    until("the flooding client is disconnected", || async {
+        metric(&http, server.addr, "tickcast_connections").await == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connections_beyond_the_limit_are_refused() {
+    let server = start(&["--dev", "--max-connections", "2"]).await;
+    let url = format!("ws://{}/v1/ws", server.addr);
+    let mut first = connect(server.addr, None).await;
+    let mut second = connect(server.addr, None).await;
+    assert_eq!(next_frame(&mut first).await.op, "hello");
+    assert_eq!(next_frame(&mut second).await.op, "hello");
+
+    assert!(
+        connect_async(url.as_str()).await.is_err(),
+        "third connection"
+    );
+
+    // Closed connections give their places back.
+    drop(first);
+    drop(second);
+    until("a place is free again", || async {
+        connect_async(url.as_str()).await.is_ok()
+    })
+    .await;
+    let http = reqwest::Client::new();
+    assert!(metric(&http, server.addr, "tickcast_connections_rejected_total").await >= 1);
+}
+
+#[tokio::test]
+async fn http_connection_that_sends_no_request_is_closed() {
+    let server = start(&["--dev", "--http-header-timeout-secs", "1"]).await;
+    let mut idle = TcpStream::connect(server.addr).await.expect("tcp connects");
+    idle.write_all(b"GET /healthz HTTP/1.1\r\n")
+        .await
+        .expect("partial request is sent");
+
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), idle.read_to_end(&mut response))
+        .await
+        .expect("server closes the connection")
+        .expect("connection closes cleanly");
+    assert!(
+        response.is_empty() || response.starts_with(b"HTTP/1.1 408"),
+        "unexpected response: {}",
+        String::from_utf8_lossy(&response)
+    );
+}
+
+#[tokio::test]
+async fn publish_checks_the_key_before_reading_the_body() {
+    let server = start(&[
+        "--jwt-secret",
+        SECRET,
+        "--api-key",
+        API_KEY,
+        "--max-payload-bytes",
+        "16",
+    ])
+    .await;
+    // Too large to be accepted, so the status shows which check ran first.
+    let oversized = json!({"channel": "a", "data": "x".repeat(4096)});
+
+    assert_eq!(
+        publish(server.addr, Some("wrong"), oversized.clone())
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(
+        publish(server.addr, Some(API_KEY), oversized)
+            .await
+            .status(),
+        413
+    );
+}
+
+#[tokio::test]
+async fn refuses_to_start_with_an_empty_secret() {
+    let cases: [&[&str]; 3] = [
+        &["--jwt-secret", "", "--api-key", API_KEY],
+        &["--jwt-secret", SECRET, "--api-key", ""],
+        // Development mode does not make an empty secret acceptable either.
+        &["--dev", "--jwt-secret", ""],
+    ];
+    for args in cases {
+        let mut argv = vec!["tickcast", "--listen", "127.0.0.1:0"];
+        argv.extend_from_slice(args);
+        assert!(
+            Server::bind(Config::parse_from(argv)).await.is_err(),
+            "{args:?}"
+        );
+    }
 }

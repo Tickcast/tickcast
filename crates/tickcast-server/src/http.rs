@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -84,14 +85,32 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Proof that a request carried the publish API key.
+///
+/// As an extractor it runs before the body is read, so a request without the
+/// key is refused without buffering what it sends.
+struct Authorized;
+
+impl FromRequestParts<Arc<AppState>> for Authorized {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        if api_key_matches(state.config.api_key.as_deref(), bearer(&parts.headers)) {
+            Ok(Self)
+        } else {
+            Err(ApiError::Unauthorized)
+        }
+    }
+}
+
 async fn publish(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    _: Authorized,
     body: Bytes,
 ) -> Result<Json<PublishResponse>, ApiError> {
-    if !api_key_matches(state.config.api_key.as_deref(), bearer(&headers)) {
-        return Err(ApiError::Unauthorized);
-    }
     let request: PublishRequest = serde_json::from_slice(&body)?;
     let limit = state.config.max_payload_bytes;
     if request.data.get().len() > limit {
@@ -112,12 +131,18 @@ async fn healthz() -> &'static str {
 async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let stats = state.hub.stats();
     let connections = state.connections.load(Ordering::Relaxed);
-    let series: [(&str, &str, &str, u64); 9] = [
+    let series: [(&str, &str, &str, u64); 10] = [
         (
             "tickcast_connections",
             "gauge",
             "Open WebSocket connections.",
             connections,
+        ),
+        (
+            "tickcast_connections_rejected_total",
+            "counter",
+            "TCP connections refused because of the connection limit.",
+            state.rejected.load(Ordering::Relaxed),
         ),
         (
             "tickcast_channels",

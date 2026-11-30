@@ -28,8 +28,8 @@ and keep the data inside your network.
   message is kept for 24 hours unless you change `--retain-ttl-secs`.
 - **Slow consumers cannot hurt fast ones.** Every connection has a bounded
   queue; a client that falls behind either loses messages or is disconnected,
-  by your choice. A client that stops reading altogether is closed after
-  `--write-timeout-secs`.
+  by your choice. A client that stops reading altogether is closed once the
+  server has been unable to write to it for `--write-timeout-secs`.
 - **JWT connection tokens** with per-channel permissions, and an API key for
   publishing.
 - **Prometheus metrics** at `/metrics`, health check at `/healthz`.
@@ -79,6 +79,8 @@ tickcast --jwt-secret "$JWT_SECRET" --api-key "$API_KEY"
 - Publishers send `Authorization: Bearer <API key>`.
 - Terminate TLS in front of Tickcast (nginx, Caddy, a cloud load balancer).
 - `/metrics` is unauthenticated; keep it on a private network.
+- Set `--max-connections` to what the machine can hold, and the process's
+  open-file limit above it.
 
 ### Publishing through Redis
 
@@ -104,9 +106,11 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--redis-prefix` | `TICKCAST_REDIS_PREFIX` | `tickcast:` | Redis channel prefix to forward |
 | `--send-queue` | `TICKCAST_SEND_QUEUE` | `256` | Frames buffered per connection |
 | `--slow-consumer` | `TICKCAST_SLOW_CONSUMER` | `drop` | `drop` or `disconnect` |
-| `--write-timeout-secs` | `TICKCAST_WRITE_TIMEOUT_SECS` | `10` | Close a client that does not take a batch of frames in this time |
+| `--write-timeout-secs` | `TICKCAST_WRITE_TIMEOUT_SECS` | `10` | Close a client that takes none of the data waiting for it in this time |
 | `--no-retain` | `TICKCAST_NO_RETAIN` | off | Do not keep the last message per channel |
 | `--retain-ttl-secs` | `TICKCAST_RETAIN_TTL_SECS` | `86400` | Keep a channel's last message this long after it was published; `0` keeps it forever |
+| `--max-connections` | `TICKCAST_MAX_CONNECTIONS` | `0` | Open TCP connections, WebSocket and HTTP together; `0` is no limit |
+| `--http-header-timeout-secs` | `TICKCAST_HTTP_HEADER_TIMEOUT_SECS` | `30` | Close an HTTP connection that sends no complete request header in this time, including an idle kept-alive one |
 | `--max-subscriptions` | `TICKCAST_MAX_SUBSCRIPTIONS` | `100` | Per connection |
 | `--max-channels` | `TICKCAST_MAX_CHANNELS` | `1000000` | Channels held in memory |
 | `--max-payload-bytes` | `TICKCAST_MAX_PAYLOAD_BYTES` | `65536` | Largest published payload |

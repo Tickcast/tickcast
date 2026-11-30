@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Lock-free counters updated on the hot path.
 #[derive(Debug, Default)]
 pub(crate) struct Stats {
+    pub(crate) channels: AtomicU64,
     pub(crate) subscriptions: AtomicU64,
     pub(crate) published: AtomicU64,
     pub(crate) delivered: AtomicU64,
@@ -18,9 +19,9 @@ impl Stats {
         }
     }
 
-    pub(crate) fn snapshot(&self, channels: usize) -> StatsSnapshot {
+    pub(crate) fn snapshot(&self) -> StatsSnapshot {
         StatsSnapshot {
-            channels: channels as u64,
+            channels: self.channels.load(Ordering::Relaxed),
             subscriptions: self.subscriptions.load(Ordering::Relaxed),
             published: self.published.load(Ordering::Relaxed),
             delivered: self.delivered.load(Ordering::Relaxed),

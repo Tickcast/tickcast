@@ -1372,6 +1372,8 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "redis",
  "reqwest",
