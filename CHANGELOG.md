@@ -8,6 +8,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Breaking:** messages are no longer queued per connection. Each channel
+  keeps its recent messages once and subscribers read them from there. With
+  a smaller connection task as well, an idle connection takes 2.8 KB instead
+  of 5.2 KB. `--send-queue` is replaced by
+  `--channel-buffer` (messages kept per channel, default 256) and
+  `--channel-buffer-secs` (how long, default 10).
+- **Breaking:** `POST /v1/publish` answers `{"seq", "subscribers"}`. It can no
+  longer say how many subscribers dropped the message, because that is now
+  decided when each of them reads; `delivered` and `dropped` are gone.
+- `--slow-consumer disconnect` closes a connection when it is found to have
+  lost messages, which is when it next reads. A connection that reads
+  nothing at all is closed by the write timeout, as before.
+- `tickcast_messages_delivered_total` counts frames handed to connections
+  for writing, not frames queued at publish time.
+
 - `tickcast-bench` publishes open-loop: every publish is sent at its
   scheduled time whether or not earlier ones were answered, and latency is
   counted from that scheduled time. Before, it waited for each answer, so a
@@ -35,6 +50,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `--slow-consumer conflate`: a subscriber with several messages of a
+  channel waiting gets only the newest. The metric
+  `tickcast_messages_conflated_total` counts the ones skipped.
 - A JavaScript and TypeScript client in `clients/js` (`@tickcast/client`,
   not yet on npm): automatic reconnect with backoff, resubscription, a fresh
   token for every connection, duplicate suppression for the replayed last
@@ -45,6 +63,9 @@ All notable changes to this project are documented here. The format follows
 - `--max-connections`: a limit on open TCP connections. It is off by default.
 - Metrics `tickcast_write_timeouts_total`, `tickcast_retained_expired_total`
   and `tickcast_connections_rejected_total`.
+- `tickcast-bench --subscriptions <n>` subscribes every connection to several
+  channels, and `SUBSCRIPTIONS` does the same for test B of
+  `bench/compare.sh`.
 - `tickcast-bench --record <file>` appends the result as a line of JSON,
   `--tag name=value` labels it, and `--max-in-flight` bounds the publishes
   waiting for an answer. The report gains the 99.9th percentile, the publish

@@ -8,6 +8,7 @@ pub(crate) struct Stats {
     pub(crate) published: AtomicU64,
     pub(crate) delivered: AtomicU64,
     pub(crate) dropped: AtomicU64,
+    pub(crate) conflated: AtomicU64,
     pub(crate) kicked: AtomicU64,
     pub(crate) retained_expired: AtomicU64,
 }
@@ -26,6 +27,7 @@ impl Stats {
             published: self.published.load(Ordering::Relaxed),
             delivered: self.delivered.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
+            conflated: self.conflated.load(Ordering::Relaxed),
             kicked: self.kicked.load(Ordering::Relaxed),
             retained_expired: self.retained_expired.load(Ordering::Relaxed),
         }
@@ -41,11 +43,13 @@ pub struct StatsSnapshot {
     pub subscriptions: u64,
     /// Messages accepted by [`Hub::publish`](crate::Hub::publish) since start.
     pub published: u64,
-    /// Frames placed into subscriber queues since start.
+    /// Frames handed to subscribers for writing since start.
     pub delivered: u64,
-    /// Frames dropped because a subscriber queue was full.
+    /// Frames slow subscribers missed because the channel no longer kept them.
     pub dropped: u64,
-    /// Subscribers disconnected for being too slow.
+    /// Frames skipped in favour of a newer one under the conflate policy.
+    pub conflated: u64,
+    /// Times a subscriber was reported as lagging under the disconnect policy.
     pub kicked: u64,
     /// Retained frames dropped because they outlived the retention TTL.
     pub retained_expired: u64,

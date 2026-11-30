@@ -50,8 +50,9 @@ at the limit of its CPUs, the generator was the bottleneck.
 
 ## Results
 
-Measured on 2026-11-30 with Tickcast built from `main` at `ed80b6e` (after
-0.2.0, unreleased).
+Measured on 2026-11-30. Tickcast is `main` after 0.2.0 (unreleased), with
+the per-channel message log; its rows were measured again after that change,
+a few hours after the other servers and in the same way.
 
 - **Machine:** one AMD Ryzen 7 7800X3D (8 cores, 16 threads) with 64 GB,
   Linux 7.2, Docker 29.9. It is a developer workstation with a desktop
@@ -65,27 +66,35 @@ Measured on 2026-11-30 with Tickcast built from `main` at `ed80b6e` (after
 
 ### What the numbers say
 
-- **Memory.** Soketi holds an idle connection in the least resident memory,
-  3.6 KB; Tickcast needs 5.2 KB, Centrifugo 35 KB (27 KB tuned) and Sockudo
-  236 KB (133 KB tuned). Counting everything charged to the container at
-  20,000 connections, Tickcast is lowest at 9.0 KB per connection against
-  Soketi's 10.9 KB, because Soketi starts at 95 MB and Tickcast at 5 MB.
+- **Memory.** Tickcast holds an idle connection in the least resident
+  memory, 2.8 KB; Soketi needs 3.6 KB, Centrifugo 35 KB (27 KB tuned) and
+  Sockudo 236 KB (133 KB tuned). Counting everything charged to the
+  container at 20,000 connections, Tickcast is at 6.7 KB per connection and
+  Soketi at 10.9 KB; most of what is left is the kernel's memory for the
+  socket.
 - **Many channels.** Up to 100,000 deliveries per second no server is
-  saturated and every p99 is under 6 ms; Tickcast's is lowest (2.7 ms at
-  100,000). At 200,000 one CPU is fully used by every server. Tickcast still
-  delivers with a median of 2 ms but a p99 of 300 ms; Centrifugo's median is
-  140 ms; Sockudo and Soketi fall seconds behind.
+  saturated, every p99 is under 6 ms and the four are within a millisecond
+  or two of each other; at 50,000 Sockudo's p99 is slightly lower than
+  Tickcast's. At 200,000 one CPU is fully used by every server. Tickcast
+  still delivers with a median of 1.4 ms and a p99 of 127 ms; Centrifugo's
+  median is 140 ms; Sockudo and Soketi fall seconds behind. A saturated row
+  moves a lot between sessions: in two earlier runs of the same Tickcast
+  build that day this p99 was 200 to 380 ms.
 - **One hot channel.** Tickcast delivers everything at all three rates, with
-  a p99 of 68 ms at 200,000 deliveries per second and 89 ms at 800,000.
+  a p99 of 60 ms at 200,000 deliveries per second and 69 ms at 800,000.
   Centrifugo also delivers everything, with a p99 of 144 ms and 1.1 s.
   Sockudo and Soketi are overloaded from 200,000 and lose messages at
   800,000.
 - **The floor in test C.** Even at 50,000 deliveries per second, with the
-  CPU a third used, the median is 36 to 47 ms for every server. One CPU
+  CPU a third used, the median is 33 to 47 ms for every server. One CPU
   takes that long to write the same message to 10,000 sockets, about 7
   microseconds each. All four servers are close here, so this cost is
   probably in the kernel's socket path more than in any server's own code;
-  that reading is an inference, not a measurement.
+  that reading is an inference, not a measurement. With Tickcast on two
+  cores (`SERVER_CPUS=6,7,14,15 LOAD_CPUS=2-5,10-13`, two runs, in
+  `bench/results/2026-11-30-ryzen-7800x3d-two-cores.jsonl`) the median in
+  this test is about 9 ms up to 2,000,000 deliveries per second. The other
+  servers were not measured on two cores.
 
 ### Setup
 
@@ -102,7 +111,7 @@ Measured on 2026-11-30 with Tickcast built from `main` at `ed80b6e` (after
 
 | Server | Connections | Runs | Memory at start | Memory holding | Per connection | Container total per connection |
 |---|---|---|---|---|---|---|
-| tickcast | 20,000 | 3 | 4.9 MB (4.9 to 5.0) | 105.7 MB (105.5 to 105.8) | 5.16 KB (5.15 to 5.16) | 9.04 KB (9.04 to 9.05) |
+| tickcast | 20,000 | 3 | 5.0 MB (4.9 to 5.1) | 59.3 MB (59.2 to 59.5) | 2.78 KB | 6.67 KB (6.67 to 6.68) |
 | centrifugo | 20,000 | 3 | 69.5 MB (69.1 to 69.7) | 753.1 MB (698.6 to 769.2) | 35.00 KB (32.20 to 35.85) | 40.66 KB (37.85 to 41.49) |
 | centrifugo-tuned | 20,000 | 3 | 69.8 MB (67.3 to 69.8) | 590.7 MB (590.1 to 610.8) | 26.77 KB (26.67 to 27.70) | 32.30 KB (32.30 to 33.34) |
 | sockudo | 10,000 | 3 | 59.4 MB (59.1 to 62.2) | 2,368.1 MB (2,362.9 to 2,375.9) | 236.12 KB (235.87 to 237.24) | 256.33 KB (256.27 to 256.45) |
@@ -115,10 +124,10 @@ Measured on 2026-11-30 with Tickcast built from `main` at `ed80b6e` (after
 
 | Server | Rate | Deliveries/s offered | Runs | Delivered | p50 ms | p99 ms | p99.9 ms | Publisher behind, ms | Server CPUs busy | Generator CPUs busy |
 |---|---|---|---|---|---|---|---|---|---|---|
-| tickcast | 5 | 50,000 | 3 | 100.0% | 1.12 (1.11 to 1.83) | 1.89 (1.87 to 2.60) | 2.07 (2.05 to 2.79) | 1 (1 to 2) | 35% (35 to 37) | 10% (9 to 10) |
-| tickcast | 10 | 100,000 | 3 | 100.0% | 1.67 (1.29 to 1.69) | 2.71 (2.39 to 2.74) | 3.09 (2.86 to 3.28) | 2 | 59% (59 to 68) | 13% (12 to 14) |
-| tickcast | 20 | 200,000 | 3 | 100.0% | 2.24 (2.14 to 2.49) | 300.55 (287.23 to 347.56) | 414.12 (385.60 to 416.06) | 1 (1 to 2) | 100% | 14% (14 to 26) |
-| tickcast | 50 | 500,000 | 3 | 100.0% | 149.99 (148.49 to 151.39) | 664.04 (653.22 to 666.09) | 750.62 (728.03 to 765.00) | 86 (45 to 104) | 100% | 17% (13 to 38) |
+| tickcast | 5 | 50,000 | 3 | 100.0% | 1.78 (1.65 to 1.85) | 2.52 (2.40 to 2.59) | 2.69 (2.57 to 2.76) | 2 | 31% (31 to 32) | 6% (6 to 7) |
+| tickcast | 10 | 100,000 | 3 | 100.0% | 1.49 (0.89 to 1.69) | 2.56 (1.91 to 2.74) | 2.99 (2.32 to 3.15) | 2 (1 to 2) | 45% (45 to 56) | 8% (8 to 13) |
+| tickcast | 20 | 200,000 | 3 | 100.0% | 1.36 (1.35 to 1.59) | 126.80 (121.10 to 138.19) | 250.48 (246.60 to 304.46) | 2 | 95% (94 to 96) | 15% (14 to 16) |
+| tickcast | 50 | 500,000 | 3 | 100.0% | 64.84 (55.29 to 93.75) | 377.65 (288.37 to 433.81) | 482.25 (410.22 to 514.61) | 9 (1 to 13) | 100% | 14% (12 to 18) |
 | centrifugo | 5 | 50,000 | 3 | 100.0% | 1.95 (1.22 to 2.00) | 2.79 (2.04 to 2.83) | 4.08 (3.03 to 4.54) | 2 (1 to 3) | 43% (42 to 44) | 13% (12 to 15) |
 | centrifugo | 10 | 100,000 | 3 | 100.0% | 1.52 (1.11 to 1.79) | 3.14 (2.96 to 3.14) | 4.67 (4.60 to 47.08) | 3 (2 to 6) | 75% (75 to 76) | 11% (11 to 16) |
 | centrifugo | 20 | 200,000 | 3 | 100.0% | 139.78 (134.94 to 142.75) | 1,614.88 (1,545.83 to 1,618.70) | 2,671.97 (2,603.53 to 2,995.77) | 86 (62 to 115) | 100% | 15% (12 to 16) |
@@ -138,9 +147,9 @@ Rate is messages per second per channel. Latency runs from the time a message wa
 
 | Server | Rate | Deliveries/s offered | Runs | Delivered | p50 ms | p99 ms | p99.9 ms | Publisher behind, ms | Server CPUs busy | Generator CPUs busy |
 |---|---|---|---|---|---|---|---|---|---|---|
-| tickcast | 5 | 50,000 | 3 | 100.0% | 36.49 (35.89 to 36.78) | 74.40 (71.76 to 77.06) | 81.61 (79.01 to 90.20) | 2 | 35% (34 to 36) | 11% (8 to 13) |
-| tickcast | 20 | 200,000 | 3 | 100.0% | 30.55 (30.39 to 30.97) | 68.05 (67.39 to 75.34) | 75.82 (75.39 to 86.22) | 1 | 100% | 18% (17 to 19) |
-| tickcast | 80 | 800,000 | 3 | 100.0% | 36.94 (35.74 to 38.13) | 89.05 (86.14 to 97.17) | 126.53 (114.65 to 151.12) | 1 | 100% | 18% (17 to 20) |
+| tickcast | 5 | 50,000 | 3 | 100.0% | 33.67 (32.69 to 33.92) | 68.43 (67.35 to 69.53) | 71.73 (71.05 to 73.04) | 2 (1 to 2) | 33% (33 to 34) | 4% (4 to 5) |
+| tickcast | 20 | 200,000 | 3 | 100.0% | 24.75 (24.45 to 24.94) | 60.07 (57.90 to 61.18) | 74.03 (69.15 to 74.38) | 1 (1 to 2) | 91% (91 to 92) | 14% (14 to 15) |
+| tickcast | 80 | 800,000 | 3 | 100.0% | 29.49 (28.83 to 29.51) | 69.47 (68.70 to 70.84) | 87.78 (87.29 to 103.13) | 1 | 100% | 16% (16 to 18) |
 | centrifugo | 5 | 50,000 | 3 | 100.0% | 46.59 (46.52 to 47.42) | 85.44 (84.47 to 86.64) | 93.03 (87.66 to 105.78) | 1 (1 to 2) | 43% (43 to 44) | 10% (9 to 12) |
 | centrifugo | 20 | 200,000 | 3 | 100.0% | 77.83 (77.15 to 78.00) | 143.66 (143.32 to 147.03) | 162.68 (160.79 to 164.83) | 1 (1 to 2) | 100% | 16% (15 to 17) |
 | centrifugo | 80 | 800,000 | 3 | 100.0% | 195.65 (189.06 to 226.43) | 1,119.59 (999.55 to 1,161.46) | 1,560.02 (1,552.16 to 1,675.20) | 2 | 100% | 14% (13 to 15) |

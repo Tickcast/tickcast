@@ -151,16 +151,15 @@ def fanout_section(rows, test):
     body = []
     for server, rate in sorted(runs, key=lambda k: (server_order(k[0]), k[1])):
         group = runs[(server, rate)]
-        offered = [
-            r["publishes_scheduled"] * r["subscribed"] / r["channels"] / r["duration_s"]
+        # Deliveries the run called for: every scheduled message to every
+        # subscription of its channel.
+        due = [
+            r["publishes_scheduled"] * r["subscribed"] * r.get("subscriptions", 1) / r["channels"]
             for r in group
         ]
+        offered = [d / r["duration_s"] for d, r in zip(due, group)]
         delivered = [
-            100 * r["deliveries_received"] * r["channels"]
-            / (r["publishes_scheduled"] * r["subscribed"])
-            if r["publishes_scheduled"] and r["subscribed"]
-            else 0.0
-            for r in group
+            100 * r["deliveries_received"] / d if d else 0.0 for d, r in zip(due, group)
         ]
         samples = cpu.get((server, rate), [])
         body.append(

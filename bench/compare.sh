@@ -37,6 +37,8 @@ LOAD_CPUS=${LOAD_CPUS:-2-5}
 MEM=${MEM:-4g}
 IDLE_CONNS=${IDLE_CONNS:-20000}
 CONNS=${CONNS:-10000}
+# Channels every connection subscribes to in test B.
+SUBSCRIPTIONS=${SUBSCRIPTIONS:-1}
 DURATION=${DURATION:-15}
 B_RATES=${B_RATES:-1 2 5 10 20}
 C_RATES=${C_RATES:-5 10 20 40 80}
@@ -197,7 +199,10 @@ fanout() { # fanout <test> <channels> <rates>
     while [ "$run" -le "$RUNS" ]; do
       echo "=== $1: $CONNS subscribers, $2 channel(s), $rate msg/s each, run $run of $RUNS"
       start
-      load "$1" "$run" -c "$CONNS" --channels "$2" --rate "$rate" --duration "$DURATION"
+      subscriptions=1
+      [ "$1" = B ] && subscriptions=$SUBSCRIPTIONS
+      load "$1" "$run" -c "$CONNS" --channels "$2" --subscriptions "$subscriptions" \
+        --rate "$rate" --duration "$DURATION"
       if await_log "^publishing"; then
         sleep $((DURATION / 3))
         # Both samples cover the same two seconds in the middle of the run.

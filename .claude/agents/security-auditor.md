@@ -17,7 +17,8 @@ Check:
    matching cannot be widened by a crafted channel name (channel names can
    never contain `*`).
 3. **Resource exhaustion.** Per-connection limits (frame size, subscriptions,
-   send queue), server limits (channels, payload size, body size), and the
+   write buffer), per-channel limits (the message buffer's size and age),
+   server limits (channels, payload size, body size, connections), and the
    idle timeout all still apply. One client must not be able to grow server
    memory without bound or stall other clients.
 4. **Injection.** Channel names and payloads reach JSON output, logs and

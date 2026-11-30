@@ -25,6 +25,10 @@ pub(crate) enum Protocol {
     Pusher,
 }
 
+/// Id of the first subscribe request on a Centrifugo connection. Replies
+/// with this id or a later one acknowledge a subscription.
+const CENTRIFUGO_FIRST_SUBSCRIBE_ID: u32 = 2;
+
 /// Event name used for messages published through the Pusher protocol.
 const PUSHER_EVENT: &str = "tick";
 
@@ -40,8 +44,8 @@ pub(crate) struct Payload {
 /// What one incoming text frame meant.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Incoming {
-    /// The subscription was acknowledged.
-    pub(crate) subscribed: bool,
+    /// Subscriptions acknowledged by this frame.
+    pub(crate) subscribed: usize,
     /// The server rejected something; the connection is useless.
     pub(crate) error: Option<String>,
     /// A frame the client must send back (keepalive answer).
@@ -85,27 +89,41 @@ impl Target {
     }
 
     /// Frames a client sends right after the socket opens to end up
-    /// subscribed to `channel`.
-    pub(crate) fn subscribe_frames(&self, channel: &str) -> Vec<String> {
+    /// subscribed to `channels`.
+    pub(crate) fn subscribe_frames(&self, channels: &[String]) -> Vec<String> {
         match self.protocol {
-            Protocol::Tickcast => {
-                vec![serde_json::json!({"op": "sub", "ch": channel}).to_string()]
-            }
+            Protocol::Tickcast => channels
+                .iter()
+                .map(|channel| serde_json::json!({"op": "sub", "ch": channel}).to_string())
+                .collect(),
             Protocol::Centrifugo => {
                 let connect = match &self.token {
                     Some(token) => serde_json::json!({"id": 1, "connect": {"token": token}}),
                     None => serde_json::json!({"id": 1, "connect": {}}),
                 };
-                vec![
-                    connect.to_string(),
-                    serde_json::json!({"id": 2, "subscribe": {"channel": channel}}).to_string(),
-                ]
+                // Request 1 connects; every later id is a subscription.
+                let subscribes =
+                    channels
+                        .iter()
+                        .zip(CENTRIFUGO_FIRST_SUBSCRIBE_ID..)
+                        .map(|(channel, id)| {
+                            serde_json::json!({"id": id, "subscribe": {"channel": channel}})
+                                .to_string()
+                        });
+                std::iter::once(connect.to_string())
+                    .chain(subscribes)
+                    .collect()
             }
-            Protocol::Pusher => vec![serde_json::json!({
-                "event": "pusher:subscribe",
-                "data": {"channel": channel},
-            })
-            .to_string()],
+            Protocol::Pusher => channels
+                .iter()
+                .map(|channel| {
+                    serde_json::json!({
+                        "event": "pusher:subscribe",
+                        "data": {"channel": channel},
+                    })
+                    .to_string()
+                })
+                .collect(),
         }
     }
 
@@ -185,7 +203,7 @@ fn read_tickcast(text: &str, sent_at: &mut Vec<u64>) -> Incoming {
     };
     match frame.op {
         "msg" => sent_at.extend(frame.data.and_then(|data| payload_time(data.get()))),
-        "sub_ok" => incoming.subscribed = true,
+        "sub_ok" => incoming.subscribed = 1,
         "err" => incoming.error = Some(frame.msg.unwrap_or_default()),
         _ => {}
     }
@@ -227,8 +245,11 @@ fn read_centrifugo(text: &str, sent_at: &mut Vec<u64>) -> Incoming {
         };
         if let Some(error) = reply.error {
             incoming.error = Some(error.to_string());
-        } else if reply.id == Some(2) {
-            incoming.subscribed = true;
+        } else if reply
+            .id
+            .is_some_and(|id| id >= CENTRIFUGO_FIRST_SUBSCRIBE_ID)
+        {
+            incoming.subscribed += 1;
         } else if let Some(publication) = reply.push.and_then(|push| push.publication) {
             sent_at.extend(payload_time(publication.data.get()));
         }
@@ -260,7 +281,7 @@ fn read_pusher(text: &str, sent_at: &mut Vec<u64>) -> Incoming {
                     });
             sent_at.extend(time);
         }
-        "pusher_internal:subscription_succeeded" => incoming.subscribed = true,
+        "pusher_internal:subscription_succeeded" => incoming.subscribed = 1,
         "pusher:ping" => incoming.reply = Some(r#"{"event":"pusher:pong","data":"{}"}"#),
         "pusher:error" => {
             incoming.error = Some(frame.data.map(|d| d.get().to_owned()).unwrap_or_default());
@@ -326,13 +347,33 @@ mod tests {
     }
 
     #[test]
+    fn subscribe_frames_cover_every_channel() {
+        let channels = ["a".to_owned(), "b".to_owned()];
+        let frames = |p| target(p).subscribe_frames(&channels);
+        assert_eq!(
+            frames(Protocol::Tickcast),
+            [r#"{"ch":"a","op":"sub"}"#, r#"{"ch":"b","op":"sub"}"#]
+        );
+        assert_eq!(
+            frames(Protocol::Centrifugo),
+            [
+                r#"{"connect":{},"id":1}"#,
+                r#"{"id":2,"subscribe":{"channel":"a"}}"#,
+                r#"{"id":3,"subscribe":{"channel":"b"}}"#,
+            ]
+        );
+        assert_eq!(frames(Protocol::Pusher).len(), 2);
+    }
+
+    #[test]
     fn tickcast_frames_are_understood() {
         let target = target(Protocol::Tickcast);
         let mut times = Vec::new();
-        assert!(
+        assert_eq!(
             target
                 .read(r#"{"op":"sub_ok","ch":"bench-0","seq":0}"#, &mut times)
-                .subscribed
+                .subscribed,
+            1
         );
         target.read(
             r#"{"op":"msg","ch":"bench-0","seq":1,"data":{"t":42,"pad":"x"}}"#,
@@ -352,9 +393,11 @@ mod tests {
             "\n",
             r#"{"id":2,"subscribe":{}}"#,
             "\n",
+            r#"{"id":3,"subscribe":{}}"#,
+            "\n",
             r#"{"push":{"channel":"bench-0","pub":{"data":{"t":7,"pad":""}}}}"#,
         );
-        assert!(target.read(batch, &mut times).subscribed);
+        assert_eq!(target.read(batch, &mut times).subscribed, 2);
         assert_eq!(times, [7]);
         assert_eq!(target.read("{}", &mut times).reply, Some("{}"));
         let refused = target.read(
@@ -362,20 +405,21 @@ mod tests {
             &mut times,
         );
         assert!(refused.error.is_some());
-        assert!(!refused.subscribed);
+        assert_eq!(refused.subscribed, 0);
     }
 
     #[test]
     fn pusher_frames_are_understood() {
         let target = target(Protocol::Pusher);
         let mut times = Vec::new();
-        assert!(
+        assert_eq!(
             target
                 .read(
                     r#"{"event":"pusher_internal:subscription_succeeded","channel":"bench-0","data":"{}"}"#,
                     &mut times
                 )
-                .subscribed
+                .subscribed,
+            1
         );
         target.read(
             r#"{"event":"tick","channel":"bench-0","data":"{\"t\":9,\"pad\":\"x\"}"}"#,

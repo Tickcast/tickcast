@@ -82,9 +82,7 @@ impl Server {
             None => {}
         }
 
-        if let Some(ttl) = config.retain_ttl() {
-            tokio::spawn(retention::sweep(state.clone(), ttl));
-        }
+        tokio::spawn(retention::sweep(state.clone(), config.sweep_period()));
 
         tracing::info!(addr = %listener.local_addr()?, "tickcast listening");
         let router = http::router(state.clone());
