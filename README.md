@@ -34,6 +34,8 @@ and keep the data inside your network.
   publishing.
 - **Prometheus metrics** at `/metrics`, health check at `/healthz`.
 - **One static-ish binary, about 4 MB.** No runtime, no required database.
+- **JavaScript and TypeScript client** for browsers and Node.js, with
+  reconnect, resubscribe and gap detection ([clients/js](clients/js)).
 
 ## Quick start
 
@@ -159,6 +161,7 @@ crates/
   tickcast-protocol  Wire protocol types, shared by server and clients.
   tickcast-server    The `tickcast` binary: WebSocket, HTTP API, auth, Redis ingest.
   tickcast-bench     The `tickcast-bench` load generator.
+clients/js         JavaScript and TypeScript client.
 docs/protocol.md   Protocol specification.
 docs/benchmarks.md Comparison with other gateways, and how to reproduce it.
 bench/compare.sh   Script that runs the comparison.
@@ -170,7 +173,7 @@ bench/compare.sh   Script that runs the comparison.
 - History and gap recovery on reconnect, using the per-channel `seq`.
 - Delta compression for JSON payloads.
 - Multi-node clustering.
-- JavaScript client SDK.
+- Client SDKs for Swift and Kotlin.
 - Benchmarks on dedicated hardware with the load generator on its own machine.
 - Lower memory per connection.
 
