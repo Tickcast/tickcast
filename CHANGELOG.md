@@ -23,6 +23,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A JavaScript and TypeScript client in `clients/js` (`@tickcast/client`,
+  not yet on npm): automatic reconnect with backoff, resubscription, a fresh
+  token for every connection, duplicate suppression for the replayed last
+  value, and gap detection.
 - `--write-timeout-secs` (default 10): a client that takes none of the data
   waiting for it in this time is disconnected. A slow client that keeps
   reading is not.

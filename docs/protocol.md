@@ -2,6 +2,7 @@
 
 The code-level source of truth is the `tickcast-protocol` crate. This document
 describes the same thing for people writing clients in other languages.
+[clients/js](../clients/js) is a complete client to read alongside it.
 
 ## Transport
 
