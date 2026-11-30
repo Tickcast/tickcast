@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Tickcast">
+  <title>Tickcast</title>
+  <!-- A tick whose tip sends out two broadcast arcs.
+       Drawn on a 64 grid, so four units are one pixel at 16 px. -->
+  <g fill="none" stroke="#FF5A1F" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 44l8 8 16-16"/>
+    <path d="M32 24a12 12 0 0 1 12 12"/>
+    <path d="M32 12a24 24 0 0 1 24 24"/>
+  </g>
+</svg>

@@ -1,7 +1,33 @@
-# Tickcast
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img src="assets/logo-light.svg" alt="Tickcast" width="340">
+  </picture>
+</p>
 
-A self-hosted realtime WebSocket gateway in a single binary. Your backend
-publishes an event once; Tickcast delivers it to every subscribed client.
+<p align="center">
+  <strong>A self-hosted realtime WebSocket gateway in a single binary.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Tickcast/tickcast/actions/workflows/ci.yml"><img src="https://github.com/Tickcast/tickcast/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/Tickcast/tickcast/releases/latest"><img src="https://img.shields.io/github/v/release/Tickcast/tickcast" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs">Docs</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="clients/js">JavaScript client</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
+
+---
+
+Your backend publishes an event once; Tickcast delivers it to every
+subscribed client.
 
 It is built for feeds where one update goes to a very large audience: live
 odds, sports scores, market data, dashboards. It is written in Rust, has no
@@ -16,26 +42,6 @@ Hosted realtime services bill per connection, so the invoice grows with your
 audience. A Node.js fleet is cheap to start and expensive to keep alive under
 load. Tickcast is the third option: run one small binary on your own machines
 and keep the data inside your network.
-
-## Features
-
-- **Channels and subscriptions** over WebSocket with a small JSON protocol
-  ([docs/protocol.md](docs/protocol.md)).
-- **Two ways to publish:** an HTTP API, or Redis pub/sub if your backend
-  already publishes there.
-- **Last value on subscribe.** A client that joins late immediately gets the
-  channel's most recent message, so a price board does not start empty. The
-  message is kept for 24 hours unless you change `--retain-ttl-secs`.
-- **Slow consumers cannot hurt fast ones.** Every connection has a bounded
-  queue; a client that falls behind either loses messages or is disconnected,
-  by your choice. A client that stops reading altogether is closed once the
-  server has been unable to write to it for `--write-timeout-secs`.
-- **JWT connection tokens** with per-channel permissions, and an API key for
-  publishing.
-- **Prometheus metrics** at `/metrics`, health check at `/healthz`.
-- **One static-ish binary, about 4 MB.** No runtime, no required database.
-- **JavaScript and TypeScript client** for browsers and Node.js, with
-  reconnect, resubscribe and gap detection ([clients/js](clients/js)).
 
 ## Quick start
 
@@ -94,6 +100,94 @@ redis-cli PUBLISH tickcast:match:123 '{"home":1.85}'
 Tickcast pattern-subscribes to `tickcast:*` (change it with `--redis-prefix`) and
 strips the prefix to get the channel name.
 
+## Features
+
+- **Channels and subscriptions** over WebSocket with a small JSON protocol
+  ([docs/protocol.md](docs/protocol.md)).
+- **Two ways to publish:** an HTTP API, or Redis pub/sub if your backend
+  already publishes there.
+- **Last value on subscribe.** A client that joins late immediately gets the
+  channel's most recent message, so a price board does not start empty. The
+  message is kept for 24 hours unless you change `--retain-ttl-secs`.
+- **Slow consumers cannot hurt fast ones.** Every connection has a bounded
+  queue; a client that falls behind either loses messages or is disconnected,
+  by your choice. A client that stops reading altogether is closed once the
+  server has been unable to write to it for `--write-timeout-secs`.
+- **JWT connection tokens** with per-channel permissions, and an API key for
+  publishing.
+- **Prometheus metrics** at `/metrics`, health check at `/healthz`.
+- **One static-ish binary, about 4 MB.** No runtime, no required database.
+- **JavaScript and TypeScript client** for browsers and Node.js, with
+  reconnect, resubscribe and gap detection ([clients/js](clients/js)).
+
+## Benchmarks
+
+Tickcast from `main` after 0.2.0, on one AMD Ryzen 7 7800X3D workstation:
+each server pinned to one CPU, the generator on four other cores, loopback,
+median of three runs. Method, full tables and caveats are in
+[docs/benchmarks.md](docs/benchmarks.md).
+
+| | Tickcast | Centrifugo 6.10.3 | Sockudo 5.2.0 | Soketi 1.6.1 |
+|---|---|---|---|---|
+| Memory per idle connection | 5.2 KB | 35 KB (27 KB tuned) | 236 KB (133 KB tuned) | 3.6 KB |
+| 100 channels, 100,000 deliveries/s: p99 latency | 2.7 ms | 3.1 ms | 3.4 ms | 5.6 ms |
+| One channel, 10,000 subscribers, 200,000 deliveries/s: p99 | 68 ms | 144 ms | 2.0 s | 3.3 s |
+| The same at 800,000 deliveries/s: delivered, p99 | 100%, 89 ms | 100%, 1.1 s | 95%, 26 s | 91%, 38 s |
+
+Soketi holds an idle connection in less memory than Tickcast. This is a
+workstation, not dedicated hardware; that run is on the roadmap.
+
+`bench/compare.sh` runs the whole comparison in Docker and `bench/report.py`
+prints its tables; the exact commands are under
+[Reproduce](docs/benchmarks.md#reproduce).
+
+### Run your own load
+
+The repository ships its own load generator so anyone can reproduce numbers:
+
+```sh
+cargo build --release
+./target/release/tickcast --dev &
+
+# Memory per connection: hold 20,000 idle subscribed connections.
+./target/release/tickcast-bench -c 20000 --rate 0 --duration 30
+
+# Fan-out: 10,000 subscribers on one channel, 20 messages per second.
+./target/release/tickcast-bench -c 10000 --channels 1 --rate 20 --duration 10
+```
+
+Raise the open-file limit first (`ulimit -n 200000`).
+
+The generator works open-loop: every message is sent at its scheduled time
+and latency is counted from that time, so a server that is slow to accept a
+message cannot hide it. To point the same load at another gateway, use
+`--protocol centrifugo` or `--protocol pusher`.
+
+## Clients
+
+**JavaScript and TypeScript** ([clients/js](clients/js)), for browsers and
+Node.js 22 or later, with no dependencies. It reconnects with exponential
+backoff and subscribes again, asks for a fresh token on every connection, and
+tells you when messages were missed so you can refetch state. It is not
+published to npm yet; build it from this repository.
+
+```ts
+import { Tickcast } from "@tickcast/client";
+
+const realtime = new Tickcast({
+  url: "wss://rt.example.com/v1/ws",
+  // Called before every connection. Return a token from your backend.
+  token: async () => (await fetch("/api/realtime-token")).text(),
+});
+
+realtime.subscribe("scores", (message) => console.log(message.data));
+```
+
+**Any other language.** Every frame is one JSON object in a WebSocket text
+frame, so any WebSocket library can speak the protocol.
+[docs/protocol.md](docs/protocol.md) is the specification. Client SDKs for
+Swift and Kotlin are on the [roadmap](#roadmap).
+
 ## Configuration
 
 Every flag has an environment variable. `tickcast --help` is the full reference.
@@ -117,46 +211,6 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--max-channels` | `TICKCAST_MAX_CHANNELS` | `1000000` | Channels held in memory |
 | `--max-payload-bytes` | `TICKCAST_MAX_PAYLOAD_BYTES` | `65536` | Largest published payload |
 | `--ping-interval-secs` | `TICKCAST_PING_INTERVAL_SECS` | `25` | Keepalive period |
-
-## Benchmarking
-
-The repository ships its own load generator so anyone can reproduce numbers:
-
-```sh
-cargo build --release
-./target/release/tickcast --dev &
-
-# Memory per connection: hold 20,000 idle subscribed connections.
-./target/release/tickcast-bench -c 20000 --rate 0 --duration 30
-
-# Fan-out: 10,000 subscribers on one channel, 20 messages per second.
-./target/release/tickcast-bench -c 10000 --channels 1 --rate 20 --duration 10
-```
-
-Raise the open-file limit first (`ulimit -n 200000`).
-
-The generator works open-loop: every message is sent at its scheduled time
-and latency is counted from that time, so a server that is slow to accept a
-message cannot hide it. To point the same load at another gateway, use
-`--protocol centrifugo` or `--protocol pusher`. `bench/compare.sh` runs the
-whole comparison in Docker and `bench/report.py` prints its tables.
-
-### Results
-
-Tickcast from `main` after 0.2.0, on one AMD Ryzen 7 7800X3D workstation:
-each server pinned to one CPU, the generator on four other cores, loopback,
-median of three runs. Method, full tables and caveats are in
-[docs/benchmarks.md](docs/benchmarks.md).
-
-| | Tickcast | Centrifugo 6.10.3 | Sockudo 5.2.0 | Soketi 1.6.1 |
-|---|---|---|---|---|
-| Memory per idle connection | 5.2 KB | 35 KB (27 KB tuned) | 236 KB (133 KB tuned) | 3.6 KB |
-| 100 channels, 100,000 deliveries/s: p99 latency | 2.7 ms | 3.1 ms | 3.4 ms | 5.6 ms |
-| One channel, 10,000 subscribers, 200,000 deliveries/s: p99 | 68 ms | 144 ms | 2.0 s | 3.3 s |
-| The same at 800,000 deliveries/s: delivered, p99 | 100%, 89 ms | 100%, 1.1 s | 95%, 26 s | 91%, 38 s |
-
-Soketi holds an idle connection in less memory than Tickcast. This is a
-workstation, not dedicated hardware; that run is on the roadmap.
 
 ## Layout
 
