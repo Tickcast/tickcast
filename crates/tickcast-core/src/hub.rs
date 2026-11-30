@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -36,6 +37,9 @@ pub struct HubConfig {
     pub slow_consumer: SlowConsumerPolicy,
     /// Keep the last frame of every channel and hand it to new subscribers.
     pub retain_last: bool,
+    /// How long a retained frame stays available after it was published.
+    /// `None` keeps it until the next publish or a restart.
+    pub retain_ttl: Option<Duration>,
     /// Upper bound on channels held in memory.
     pub max_channels: usize,
 }
@@ -45,6 +49,7 @@ impl Default for HubConfig {
         Self {
             slow_consumer: SlowConsumerPolicy::default(),
             retain_last: true,
+            retain_ttl: None,
             max_channels: 1_000_000,
         }
     }
@@ -92,9 +97,15 @@ pub struct PublishOutcome {
     pub kicked: u64,
 }
 
+/// The last frame of a channel and when it was published.
+struct Retained<F> {
+    frame: F,
+    at: Instant,
+}
+
 struct Channel<F> {
     seq: u64,
-    last: Option<F>,
+    last: Option<Retained<F>>,
     subs: HashMap<ConnId, Subscriber<F>>,
 }
 
@@ -172,11 +183,23 @@ impl<F: Clone> Hub<F> {
         if !already {
             self.stats.subscriptions.fetch_add(1, Ordering::Relaxed);
         }
+        let last = channel
+            .last
+            .as_ref()
+            .filter(|retained| !self.is_expired(retained.at, Instant::now()))
+            .map(|retained| retained.frame.clone());
         Subscribed {
             seq: channel.seq,
-            last: channel.last.clone(),
+            last,
             already,
         }
+    }
+
+    /// `true` once a frame retained at `at` is older than the configured TTL.
+    fn is_expired(&self, at: Instant, now: Instant) -> bool {
+        self.config
+            .retain_ttl
+            .is_some_and(|ttl| now.saturating_duration_since(at) >= ttl)
     }
 
     /// Removes `conn` from `channel`. Returns `false` if it was not subscribed.
@@ -256,7 +279,10 @@ impl<F: Clone> Hub<F> {
         );
 
         if self.config.retain_last {
-            state.last = Some(frame);
+            state.last = Some(Retained {
+                frame,
+                at: Instant::now(),
+            });
         }
         drop(entry);
 
@@ -275,6 +301,33 @@ impl<F: Clone> Hub<F> {
             dropped,
             kicked,
         }
+    }
+
+    /// Drops every retained frame that is older than [`HubConfig::retain_ttl`]
+    /// as of `now`, and removes channels that are left with no subscribers.
+    /// Returns the number of frames dropped.
+    ///
+    /// Without this, a channel that was published to once is held until the
+    /// process exits. The scan write-locks one map shard at a time, so call it
+    /// from a blocking thread, not from a task that serves connections.
+    pub fn expire_retained(&self, now: Instant) -> u64 {
+        if self.config.retain_ttl.is_none() {
+            return 0;
+        }
+        let mut expired = 0u64;
+        self.channels.retain(|_, channel| {
+            let stale = channel
+                .last
+                .as_ref()
+                .is_some_and(|retained| self.is_expired(retained.at, now));
+            if stale {
+                channel.last = None;
+                expired += 1;
+            }
+            !channel.is_disposable()
+        });
+        Stats::add(&self.stats.retained_expired, expired);
+        expired
     }
 
     /// Returns the current counters.
@@ -353,6 +406,72 @@ mod tests {
         assert_eq!(subscribed.last, Some(9));
         assert_eq!(subscribed.seq, 2);
         assert!(!subscribed.already);
+    }
+
+    #[test]
+    fn retained_frame_is_handed_out_only_within_its_ttl() {
+        let fresh = hub(HubConfig {
+            retain_ttl: Some(Duration::from_secs(3600)),
+            ..HubConfig::default()
+        });
+        fresh.publish("odds", |_| 7);
+        let (sub, _rx, _) = subscriber(8);
+        let subscribed = fresh
+            .subscribe("odds", fresh.next_conn_id(), sub)
+            .expect("subscribe");
+        assert_eq!(subscribed.last, Some(7));
+
+        // A zero TTL makes every retained frame stale at once.
+        let stale = hub(HubConfig {
+            retain_ttl: Some(Duration::ZERO),
+            ..HubConfig::default()
+        });
+        stale.publish("odds", |_| 7);
+        let (sub, _rx, _) = subscriber(8);
+        let subscribed = stale
+            .subscribe("odds", stale.next_conn_id(), sub)
+            .expect("subscribe");
+        assert_eq!(subscribed.last, None);
+        assert_eq!(subscribed.seq, 1);
+    }
+
+    #[test]
+    fn expire_retained_frees_idle_channels_and_keeps_subscribed_ones() {
+        let ttl = Duration::from_secs(60);
+        let hub = hub(HubConfig {
+            retain_ttl: Some(ttl),
+            ..HubConfig::default()
+        });
+        let (sub, _rx, _) = subscriber(8);
+        hub.subscribe("busy", hub.next_conn_id(), sub)
+            .expect("subscribe");
+        hub.publish("busy", |_| 1);
+        hub.publish("idle", |_| 2);
+
+        assert_eq!(hub.expire_retained(Instant::now()), 0);
+        assert_eq!(hub.stats().channels, 2);
+
+        assert_eq!(hub.expire_retained(Instant::now() + ttl), 2);
+        assert_eq!(hub.stats().channels, 1);
+        assert_eq!(hub.stats().retained_expired, 2);
+
+        // The subscribed channel keeps counting where it was.
+        let (late, _late_rx, _) = subscriber(8);
+        let subscribed = hub
+            .subscribe("busy", hub.next_conn_id(), late)
+            .expect("subscribe");
+        assert_eq!((subscribed.seq, subscribed.last), (1, None));
+        assert_eq!(hub.publish("busy", |seq| seq).seq, 2);
+    }
+
+    #[test]
+    fn retained_frames_never_expire_without_a_ttl() {
+        let hub = hub(HubConfig::default());
+        hub.publish("odds", |_| 7);
+
+        let far_future = Instant::now() + Duration::from_secs(10 * 365 * 24 * 3600);
+        assert_eq!(hub.expire_retained(far_future), 0);
+        assert_eq!(hub.stats().channels, 1);
     }
 
     #[test]

@@ -112,7 +112,7 @@ async fn healthz() -> &'static str {
 async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let stats = state.hub.stats();
     let connections = state.connections.load(Ordering::Relaxed);
-    let series: [(&str, &str, &str, u64); 7] = [
+    let series: [(&str, &str, &str, u64); 9] = [
         (
             "tickcast_connections",
             "gauge",
@@ -154,6 +154,18 @@ async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             "counter",
             "Subscribers disconnected for being slow.",
             stats.kicked,
+        ),
+        (
+            "tickcast_write_timeouts_total",
+            "counter",
+            "Connections closed because the client stopped reading.",
+            state.write_timeouts.load(Ordering::Relaxed),
+        ),
+        (
+            "tickcast_retained_expired_total",
+            "counter",
+            "Retained messages dropped after the retention TTL.",
+            stats.retained_expired,
         ),
     ];
 

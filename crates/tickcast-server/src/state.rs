@@ -30,6 +30,8 @@ pub struct AppState {
     pub(crate) config: Config,
     pub(crate) auth: Authorizer,
     pub(crate) connections: AtomicU64,
+    /// Connections closed because the peer stopped taking data.
+    pub(crate) write_timeouts: AtomicU64,
     pub(crate) shutdown: watch::Receiver<bool>,
 }
 
@@ -39,6 +41,7 @@ impl AppState {
             hub: Hub::new(config.hub()),
             auth: Authorizer::new(config.jwt_secret.as_deref()),
             connections: AtomicU64::new(0),
+            write_timeouts: AtomicU64::new(0),
             shutdown,
             config,
         }

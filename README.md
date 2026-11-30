@@ -24,10 +24,12 @@ and keep the data inside your network.
 - **Two ways to publish:** an HTTP API, or Redis pub/sub if your backend
   already publishes there.
 - **Last value on subscribe.** A client that joins late immediately gets the
-  channel's most recent message, so a price board is never empty.
+  channel's most recent message, so a price board does not start empty. The
+  message is kept for 24 hours unless you change `--retain-ttl-secs`.
 - **Slow consumers cannot hurt fast ones.** Every connection has a bounded
   queue; a client that falls behind either loses messages or is disconnected,
-  by your choice.
+  by your choice. A client that stops reading altogether is closed after
+  `--write-timeout-secs`.
 - **JWT connection tokens** with per-channel permissions, and an API key for
   publishing.
 - **Prometheus metrics** at `/metrics`, health check at `/healthz`.
@@ -102,7 +104,9 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--redis-prefix` | `TICKCAST_REDIS_PREFIX` | `tickcast:` | Redis channel prefix to forward |
 | `--send-queue` | `TICKCAST_SEND_QUEUE` | `256` | Frames buffered per connection |
 | `--slow-consumer` | `TICKCAST_SLOW_CONSUMER` | `drop` | `drop` or `disconnect` |
+| `--write-timeout-secs` | `TICKCAST_WRITE_TIMEOUT_SECS` | `10` | Close a client that does not take a batch of frames in this time |
 | `--no-retain` | `TICKCAST_NO_RETAIN` | off | Do not keep the last message per channel |
+| `--retain-ttl-secs` | `TICKCAST_RETAIN_TTL_SECS` | `86400` | Keep a channel's last message this long after it was published; `0` keeps it forever |
 | `--max-subscriptions` | `TICKCAST_MAX_SUBSCRIPTIONS` | `100` | Per connection |
 | `--max-channels` | `TICKCAST_MAX_CHANNELS` | `1000000` | Channels held in memory |
 | `--max-payload-bytes` | `TICKCAST_MAX_PAYLOAD_BYTES` | `65536` | Largest published payload |

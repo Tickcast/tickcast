@@ -8,6 +8,7 @@ pub mod config;
 mod http;
 #[cfg(feature = "redis")]
 mod redis_ingest;
+mod retention;
 mod state;
 mod ws;
 
@@ -79,6 +80,10 @@ impl Server {
             #[cfg(not(feature = "redis"))]
             Some(_) => anyhow::bail!("this build has no Redis support (feature `redis` is off)"),
             None => {}
+        }
+
+        if let Some(ttl) = config.retain_ttl() {
+            tokio::spawn(retention::sweep(state.clone(), ttl));
         }
 
         tracing::info!(addr = %listener.local_addr()?, "tickcast listening");

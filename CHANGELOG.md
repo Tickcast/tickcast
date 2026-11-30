@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- A channel's retained last message now expires 24 hours after it was
+  published. Before, it was kept until the server restarted, so every channel
+  ever published to stayed in memory. `--retain-ttl-secs` changes the time;
+  `0` restores the old behaviour.
+- The read buffer of every connection is 256 bytes instead of 4 KB, which
+  lowers memory per connection.
+
+### Added
+
+- `--write-timeout-secs` (default 10): a client that does not take the frames
+  written to it in this time is disconnected.
+- Metrics `tickcast_write_timeouts_total` and
+  `tickcast_retained_expired_total`.
+
+### Fixed
+
+- A client that stopped reading kept its connection indefinitely: token
+  expiry, `--slow-consumer disconnect` and shutdown were all ignored while
+  the server was blocked writing to it, and nothing ended the blocked write.
+
 ## [0.2.0] - 2026-11-29
 
 ### Changed
