@@ -1,4 +1,6 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -48,6 +50,12 @@ pub struct HubConfig {
     pub buffer_frames: usize,
     /// Longest a channel keeps a frame for subscribers that have not read it.
     pub buffer_age: Duration,
+    /// Keep the buffer of a channel that has no subscribers. Off, such a
+    /// channel keeps only its last frame, since nobody can be behind on it.
+    /// On, a subscriber that comes back within the buffer's limits can
+    /// [`Resume`] where it stopped, at the cost of memory for every channel
+    /// that is published to.
+    pub buffer_unwatched: bool,
 }
 
 impl Default for HubConfig {
@@ -59,6 +67,7 @@ impl Default for HubConfig {
             max_channels: 1_000_000,
             buffer_frames: 256,
             buffer_age: Duration::from_secs(10),
+            buffer_unwatched: false,
         }
     }
 }
@@ -79,13 +88,32 @@ pub enum HubError {
 #[error("subscriber fell behind the channel's buffer")]
 pub struct Lagged;
 
+/// Where a subscriber that was here before stopped reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resume {
+    /// The [`Subscribed::epoch`] it was given then. Sequence numbers only
+    /// mean something within one epoch.
+    pub epoch: u64,
+    /// Sequence number of the last message it received.
+    pub since: u64,
+}
+
 /// State of a channel at the moment of a successful [`Hub::subscribe`].
 #[derive(Debug)]
 pub struct Subscribed<F> {
     /// Sequence number of the latest message published to the channel.
     pub seq: u64,
-    /// The retained last frame, if retention is on and one exists.
+    /// Identifies this run of the channel's sequence numbers. It changes
+    /// when the channel is forgotten and created again, and with every
+    /// restart, which are the times the numbers start over.
+    pub epoch: u64,
+    /// The retained last frame, if retention is on and one exists. `None`
+    /// when `recovered`: the subscriber is about to read it with the rest.
     pub last: Option<F>,
+    /// The subscriber asked to [`Resume`] and the channel still holds every
+    /// frame after the one it named, so [`Hub::drain`] hands it exactly what
+    /// it missed.
+    pub recovered: bool,
 }
 
 /// Result of a [`Hub::publish`].
@@ -126,6 +154,8 @@ impl<F> Log<F> {
 
 struct Channel<F> {
     name: Arc<str>,
+    /// See [`Subscribed::epoch`].
+    epoch: u64,
     /// Copy of `Log::head` that subscribers can read without the lock.
     head: AtomicU64,
     log: RwLock<Log<F>>,
@@ -171,6 +201,11 @@ impl<F> Subscription<F> {
     pub fn head(&self) -> u64 {
         self.channel.head.load(Ordering::Acquire)
     }
+
+    /// The channel's epoch; see [`Subscribed::epoch`].
+    pub fn epoch(&self) -> u64 {
+        self.channel.epoch
+    }
 }
 
 impl<F> Drop for Subscription<F> {
@@ -198,6 +233,10 @@ impl<F> std::fmt::Debug for Subscription<F> {
 /// parts are kept small: with a million channels each holds about a thousand.
 const CHANNEL_SHARDS: usize = 1024;
 
+/// Epochs are sent to clients as JSON numbers, and JavaScript keeps integers
+/// exact only up to 53 bits.
+const EPOCH_MASK: u64 = (1 << 53) - 1;
+
 /// Channel registry and fan-out engine.
 ///
 /// A publish appends one frame to its channel's log and wakes the channel's
@@ -213,6 +252,10 @@ pub struct Hub<F> {
     config: HubConfig,
     stats: Arc<Stats>,
     next_conn: AtomicU64,
+    /// Keyed with random numbers at start, so that no epoch of this run
+    /// repeats one of an earlier run.
+    epochs: RandomState,
+    created: AtomicU64,
 }
 
 impl<F: Clone> Hub<F> {
@@ -223,6 +266,8 @@ impl<F: Clone> Hub<F> {
             config,
             stats: Arc::new(Stats::default()),
             next_conn: AtomicU64::new(1),
+            epochs: RandomState::new(),
+            created: AtomicU64::new(0),
         }
     }
 
@@ -243,19 +288,24 @@ impl<F: Clone> Hub<F> {
         conn: ConnId,
         wake: &Arc<Notify>,
     ) -> Result<(Subscription<F>, Subscribed<F>), HubError> {
-        self.subscribe_within(channel, conn, wake, self.config.max_channels)
+        self.subscribe_within(channel, conn, wake, self.config.max_channels, None)
     }
 
     /// Like [`Hub::subscribe`], but a channel that does not exist yet is only
     /// created while the hub holds fewer than `max_channels` channels. A
     /// lower number than [`HubConfig::max_channels`] keeps one kind of
     /// subscriber from using up the room every other kind needs.
+    ///
+    /// With `resume`, the subscription starts after the message the
+    /// subscriber says it last received, if the channel still holds
+    /// everything since; [`Subscribed::recovered`] says whether it did.
     pub fn subscribe_within(
         &self,
         channel: &str,
         conn: ConnId,
         wake: &Arc<Notify>,
         max_channels: usize,
+        resume: Option<Resume>,
     ) -> Result<(Subscription<F>, Subscribed<F>), HubError> {
         let max_channels = max_channels.min(self.config.max_channels);
         loop {
@@ -276,19 +326,38 @@ impl<F: Clone> Hub<F> {
                     return Err(HubError::AlreadySubscribed);
                 }
                 wakers.insert(conn, wake.clone());
+                // Recoverable if the numbers are the same run, the subscriber
+                // is not ahead of the channel, and nothing after its place
+                // has been dropped from the log.
+                let cursor = resume
+                    .filter(|resume| {
+                        resume.epoch == entry.epoch
+                            && resume.since <= log.head
+                            && resume.since + 1 >= log.oldest()
+                    })
+                    .map(|resume| resume.since);
                 let last = log
                     .frames
                     .back()
                     .filter(|newest| newest.retained && !self.is_expired(newest.at, Instant::now()))
+                    .filter(|_| cursor.is_none())
                     .map(|newest| newest.frame.clone());
-                Subscribed {
+                let subscribed = Subscribed {
                     seq: log.head,
+                    epoch: entry.epoch,
                     last,
-                }
+                    recovered: cursor.is_some(),
+                };
+                (cursor.unwrap_or(log.head), subscribed)
             };
+            let (cursor, subscribed) = subscribed;
             self.stats.subscriptions.fetch_add(1, Ordering::Relaxed);
+            if cursor < subscribed.seq {
+                // What it missed is in the log; no publish may come to say so.
+                wake.notify_one();
+            }
             let subscription = Subscription {
-                cursor: subscribed.seq,
+                cursor,
                 channel: entry,
                 conn,
             };
@@ -382,7 +451,7 @@ impl<F: Clone> Hub<F> {
             // The log is unlocked again, so the subscribers woken here can
             // read it while the rest are still being woken.
             let wakers = lock(&entry.wakers);
-            if wakers.is_empty() {
+            if wakers.is_empty() && !self.config.buffer_unwatched {
                 // Nobody can be waiting for the older frames: a subscriber
                 // that arrives later starts after the newest one. Without
                 // this, every channel nobody watches would hold a full log.
@@ -520,8 +589,11 @@ impl<F: Clone> Hub<F> {
             .entry(name.clone())
             .or_insert_with(|| {
                 self.stats.channels.fetch_add(1, Ordering::Relaxed);
+                let created = self.created.fetch_add(1, Ordering::Relaxed);
                 Arc::new(Channel {
                     name,
+                    // Never zero, which a client may use for "none".
+                    epoch: (self.epochs.hash_one(created) & EPOCH_MASK).max(1),
                     head: AtomicU64::new(0),
                     log: RwLock::new(Log {
                         head: 0,
@@ -953,6 +1025,152 @@ mod tests {
         assert_eq!(hub.stats().channels, 0);
     }
 
+    /// Subscribes a new connection to `channel`, asking to resume.
+    fn rejoin(
+        hub: &Hub<u64>,
+        channel: &str,
+        resume: Resume,
+    ) -> (Subscription<u64>, Subscribed<u64>, Arc<Notify>) {
+        let wake = wake();
+        let (subscription, subscribed) = hub
+            .subscribe_within(channel, hub.next_conn_id(), &wake, usize::MAX, Some(resume))
+            .expect("subscribe");
+        (subscription, subscribed, wake)
+    }
+
+    #[tokio::test]
+    async fn a_returning_subscriber_resumes_where_it_stopped() {
+        let hub = hub(HubConfig::default());
+        let (_watcher, _) = join(&hub, "odds");
+        let (mut first, subscribed) = join(&hub, "odds");
+        hub.publish("odds", |seq| seq);
+        assert_eq!(read_all(&hub, &mut first, 64), Ok(vec![1]));
+        let resume = Resume {
+            epoch: subscribed.epoch,
+            since: 1,
+        };
+        hub.unsubscribe(first);
+        hub.publish("odds", |seq| seq);
+        hub.publish("odds", |seq| seq);
+
+        let (mut back, subscribed, wake) = rejoin(&hub, "odds", resume);
+
+        assert!(subscribed.recovered);
+        assert_eq!((subscribed.seq, subscribed.last), (3, None));
+        // It is told at once that there is something to read.
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("the subscriber is woken");
+        assert_eq!(read_all(&hub, &mut back, 64), Ok(vec![2, 3]));
+        hub.publish("odds", |seq| seq);
+        assert_eq!(read_all(&hub, &mut back, 64), Ok(vec![4]));
+    }
+
+    #[test]
+    fn resuming_with_nothing_missed_replays_nothing() {
+        let hub = hub(HubConfig::default());
+        let (_watcher, subscribed) = join(&hub, "odds");
+        hub.publish("odds", |seq| seq);
+
+        let resume = Resume {
+            epoch: subscribed.epoch,
+            since: 1,
+        };
+        let (mut back, subscribed, _) = rejoin(&hub, "odds", resume);
+
+        assert!(subscribed.recovered);
+        assert_eq!(subscribed.last, None);
+        assert_eq!(read_all(&hub, &mut back, 64), Ok(vec![]));
+    }
+
+    #[test]
+    fn resume_is_refused_when_the_channel_cannot_fill_the_gap() {
+        let hub = hub(HubConfig {
+            buffer_frames: 2,
+            ..HubConfig::default()
+        });
+        let (_watcher, subscribed) = join(&hub, "odds");
+        let epoch = subscribed.epoch;
+        for _ in 0..5 {
+            hub.publish("odds", |seq| seq);
+        }
+        let refused = |resume: Resume| {
+            let (mut back, subscribed, _) = rejoin(&hub, "odds", resume);
+            // Refused, it starts like any new subscriber: the last value
+            // now, and what is published from here on.
+            assert_eq!((subscribed.seq, subscribed.last), (5, Some(5)));
+            assert_eq!(read_all(&hub, &mut back, 64), Ok(vec![]));
+            !subscribed.recovered
+        };
+
+        // The log holds 4 and 5; whoever stopped at 2 has lost 3 for good.
+        assert!(refused(Resume { epoch, since: 2 }));
+        // Numbers from another run of the channel mean nothing here.
+        assert!(refused(Resume {
+            epoch: epoch + 1,
+            since: 4
+        }));
+        // Nor does a place the channel has not reached.
+        assert!(refused(Resume { epoch, since: 9 }));
+
+        let (mut back, subscribed, _) = rejoin(&hub, "odds", Resume { epoch, since: 3 });
+        assert!(subscribed.recovered);
+        assert_eq!(read_all(&hub, &mut back, 64), Ok(vec![4, 5]));
+    }
+
+    #[test]
+    fn a_lone_subscriber_can_resume_only_if_unwatched_channels_keep_their_buffer() {
+        for (buffer_unwatched, expected) in [(false, None), (true, Some(vec![2, 3]))] {
+            let hub = hub(HubConfig {
+                buffer_unwatched,
+                ..HubConfig::default()
+            });
+            let (mut only, subscribed) = join(&hub, "odds");
+            hub.publish("odds", |seq| seq);
+            assert_eq!(read_all(&hub, &mut only, 64), Ok(vec![1]));
+            hub.unsubscribe(only);
+            // Nobody is subscribed while these are published.
+            hub.publish("odds", |seq| seq);
+            hub.publish("odds", |seq| seq);
+
+            let resume = Resume {
+                epoch: subscribed.epoch,
+                since: 1,
+            };
+            let (mut back, subscribed, _) = rejoin(&hub, "odds", resume);
+
+            assert_eq!(
+                subscribed.recovered,
+                expected.is_some(),
+                "{buffer_unwatched}"
+            );
+            if let Some(missed) = expected {
+                assert_eq!(read_all(&hub, &mut back, 64), Ok(missed));
+            }
+        }
+    }
+
+    #[test]
+    fn a_channel_created_again_has_another_epoch() {
+        let hub = hub(HubConfig {
+            retain_last: false,
+            ..HubConfig::default()
+        });
+        let (first, before) = join(&hub, "odds");
+        assert_eq!(first.epoch(), before.epoch);
+        assert!(before.epoch > 0 && before.epoch <= EPOCH_MASK);
+        hub.unsubscribe(first);
+
+        let (_second, after) = join(&hub, "odds");
+        assert_ne!(before.epoch, after.epoch);
+        // Other channels and other hubs do not share it either.
+        assert_ne!(join(&hub, "scores").1.epoch, after.epoch);
+        assert_ne!(
+            join(&super::Hub::new(HubConfig::default()), "odds").1.epoch,
+            after.epoch
+        );
+    }
+
     #[test]
     fn sweep_frees_idle_channels_and_keeps_subscribed_ones() {
         let ttl = Duration::from_secs(60);
@@ -1066,17 +1284,21 @@ mod tests {
             ..HubConfig::default()
         });
         let conn = hub.next_conn_id();
-        let _a = hub.subscribe_within("a", conn, &wake(), 2).expect("first");
-        let _b = hub.subscribe_within("b", conn, &wake(), 2).expect("second");
+        let _a = hub
+            .subscribe_within("a", conn, &wake(), 2, None)
+            .expect("first");
+        let _b = hub
+            .subscribe_within("b", conn, &wake(), 2, None)
+            .expect("second");
 
         assert_eq!(
-            hub.subscribe_within("c", conn, &wake(), 2).err(),
+            hub.subscribe_within("c", conn, &wake(), 2, None).err(),
             Some(HubError::ChannelLimit)
         );
         // An existing channel can still be joined, and the full budget is
         // there for whoever has it.
         assert!(hub
-            .subscribe_within("a", hub.next_conn_id(), &wake(), 2)
+            .subscribe_within("a", hub.next_conn_id(), &wake(), 2, None)
             .is_ok());
         assert!(hub.subscribe("c", conn, &wake()).is_ok());
     }

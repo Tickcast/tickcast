@@ -753,3 +753,151 @@ async fn refuses_to_start_with_an_empty_secret() {
         );
     }
 }
+
+/// Connects, subscribes to `channel` and returns the client with the
+/// `sub_ok` it got. `resume` is the `(since, epoch)` to ask to resume from.
+async fn subscribed(
+    addr: SocketAddr,
+    channel: &str,
+    resume: Option<(u64, u64)>,
+) -> (Client, ServerFrame) {
+    let mut client = connect(addr, None).await;
+    assert_eq!(next_frame(&mut client).await.op, "hello");
+    let mut sub = json!({"op": "sub", "ch": channel});
+    if let Some((since, epoch)) = resume {
+        sub["since"] = json!(since);
+        sub["epoch"] = json!(epoch);
+    }
+    send(&mut client, sub).await;
+    let sub_ok = next_frame(&mut client).await;
+    assert_eq!(sub_ok.op, "sub_ok");
+    (client, sub_ok)
+}
+
+/// Proves that nothing else is waiting for `client`.
+async fn expect_nothing_more(client: &mut Client) {
+    send(client, json!({"op": "ping"})).await;
+    assert_eq!(next_frame(client).await.op, "pong");
+}
+
+#[tokio::test]
+async fn reconnecting_client_gets_exactly_what_it_missed() {
+    let server = start(&["--dev"]).await;
+    let http = reqwest::Client::new();
+    // Someone else stays subscribed, so the channel keeps its messages.
+    let (_watcher, _) = subscribed(server.addr, "odds", None).await;
+    let (mut client, sub_ok) = subscribed(server.addr, "odds", None).await;
+    let epoch = sub_ok.epoch.expect("sub_ok carries the epoch");
+    assert_eq!(sub_ok.recovered, None, "nothing was asked for");
+
+    publish_outcome(&http, server.addr, None, "odds", &json!(1)).await;
+    assert_eq!(next_frame(&mut client).await.seq, Some(1));
+    drop(client);
+    publish_outcome(&http, server.addr, None, "odds", &json!(2)).await;
+    publish_outcome(&http, server.addr, None, "odds", &json!(3)).await;
+
+    let (mut back, sub_ok) = subscribed(server.addr, "odds", Some((1, epoch))).await;
+    assert_eq!(
+        (sub_ok.seq, sub_ok.epoch, sub_ok.recovered),
+        (Some(3), Some(epoch), Some(true))
+    );
+    for seq in [2, 3] {
+        let frame = next_frame(&mut back).await;
+        assert_eq!((frame.op.as_str(), frame.seq), ("msg", Some(seq)));
+        assert_eq!(frame.data.expect("payload").get(), seq.to_string());
+    }
+    publish_outcome(&http, server.addr, None, "odds", &json!(4)).await;
+    assert_eq!(next_frame(&mut back).await.seq, Some(4));
+}
+
+#[tokio::test]
+async fn resuming_with_nothing_missed_sends_nothing_again() {
+    let server = start(&["--dev"]).await;
+    let http = reqwest::Client::new();
+    let (mut watcher, sub_ok) = subscribed(server.addr, "odds", None).await;
+    let epoch = sub_ok.epoch.expect("epoch");
+    publish_outcome(&http, server.addr, None, "odds", &json!(1)).await;
+    assert_eq!(next_frame(&mut watcher).await.seq, Some(1));
+
+    let (mut back, sub_ok) = subscribed(server.addr, "odds", Some((1, epoch))).await;
+    assert_eq!((sub_ok.seq, sub_ok.recovered), (Some(1), Some(true)));
+    // Not even the last value: the client says it has it.
+    expect_nothing_more(&mut back).await;
+}
+
+#[tokio::test]
+async fn recovery_is_refused_when_the_channel_cannot_fill_the_gap() {
+    let server = start(&["--dev", "--channel-buffer", "2"]).await;
+    let http = reqwest::Client::new();
+    let (_watcher, sub_ok) = subscribed(server.addr, "odds", None).await;
+    let epoch = sub_ok.epoch.expect("epoch");
+    for n in 1..=5 {
+        publish_outcome(&http, server.addr, None, "odds", &json!(n)).await;
+    }
+
+    // Stopped at 1 with only 4 and 5 kept; an epoch from another run of the
+    // channel; a place the channel has not reached.
+    for resume in [(1, epoch), (4, epoch + 1), (9, epoch)] {
+        let (mut back, sub_ok) = subscribed(server.addr, "odds", Some(resume)).await;
+        assert_eq!(
+            (sub_ok.seq, sub_ok.recovered),
+            (Some(5), Some(false)),
+            "{resume:?}"
+        );
+        // It starts like a new subscriber, with the last value.
+        assert_eq!(next_frame(&mut back).await.seq, Some(5));
+        expect_nothing_more(&mut back).await;
+    }
+
+    // `since` without the epoch it belongs to asks for nothing.
+    let mut client = connect(server.addr, None).await;
+    next_frame(&mut client).await;
+    send(&mut client, json!({"op": "sub", "ch": "odds", "since": 4})).await;
+    assert_eq!(next_frame(&mut client).await.recovered, None);
+}
+
+#[tokio::test]
+async fn only_subscriber_of_a_channel_recovers_if_idle_channels_are_buffered() {
+    for (args, recovers) in [
+        // The buffer is large so that what is published while the server
+        // has yet to notice the client leaving cannot push anything out.
+        (vec!["--dev", "--channel-buffer", "100000"], false),
+        (
+            vec![
+                "--dev",
+                "--channel-buffer",
+                "100000",
+                "--buffer-idle-channels",
+            ],
+            true,
+        ),
+    ] {
+        let server = start(&args).await;
+        let http = reqwest::Client::new();
+        let (mut only, sub_ok) = subscribed(server.addr, "odds", None).await;
+        let epoch = sub_ok.epoch.expect("epoch");
+        publish_outcome(&http, server.addr, None, "odds", &json!(1)).await;
+        assert_eq!(next_frame(&mut only).await.seq, Some(1));
+        drop(only);
+        // Published while nobody is subscribed. The first of them is only
+        // certain to find nobody once the server has seen the client go.
+        until("the server notices the client left", || async {
+            publish_outcome(&http, server.addr, None, "odds", &json!("x")).await["subscribers"] == 0
+        })
+        .await;
+        let head = publish_outcome(&http, server.addr, None, "odds", &json!("y")).await["seq"]
+            .as_u64()
+            .expect("seq");
+
+        let (mut back, sub_ok) = subscribed(server.addr, "odds", Some((1, epoch))).await;
+        assert_eq!(sub_ok.recovered, Some(recovers), "{args:?}");
+        if recovers {
+            for seq in 2..=head {
+                assert_eq!(next_frame(&mut back).await.seq, Some(seq));
+            }
+        } else {
+            assert_eq!(next_frame(&mut back).await.seq, Some(head));
+        }
+        expect_nothing_more(&mut back).await;
+    }
+}

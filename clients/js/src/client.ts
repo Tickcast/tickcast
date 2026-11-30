@@ -35,8 +35,12 @@ export interface SubscriptionHandlers<T = unknown> {
   onMessage: (message: Message<T>) => void;
   /** Messages were missed; refetch state from your backend if you need it. */
   onGap?: (gap: Gap) => void;
-  /** The server confirmed the subscription, after every (re)connect. */
-  onSubscribed?: () => void;
+  /**
+   * The server confirmed the subscription, after every (re)connect.
+   * `recovered` is `true` when the client had been subscribed before and the
+   * server is sending exactly the messages it missed, so nothing was lost.
+   */
+  onSubscribed?: (info: { recovered: boolean }) => void;
   /** The server refused the subscription. It is retried on reconnect. */
   onError?: (error: SubscriptionError) => void;
 }
@@ -100,6 +104,11 @@ interface Channel {
   handlers: Set<SubscriptionHandlers<never>>;
   /** Sequence number of the last message delivered to the handlers. */
   lastSeq: number | undefined;
+  /**
+   * The epoch `lastSeq` belongs to. Sequence numbers start over when the
+   * server restarts or forgets a channel, and the epoch changes with them.
+   */
+  epoch: number | undefined;
 }
 
 const NORMAL_CLOSURE = 1000;
@@ -110,8 +119,9 @@ const CLOSE_UNRESPONSIVE = 4000;
  * A connection to a Tickcast gateway.
  *
  * It reconnects by itself with exponential backoff, subscribes again after
- * every reconnect, drops the duplicate the server replays as the channel's
- * last value, and reports messages that were missed.
+ * every reconnect asking for the messages it missed, drops the duplicate the
+ * server replays as the channel's last value, and reports messages that
+ * could not be recovered.
  */
 export class Tickcast {
   readonly #options: ResolvedOptions;
@@ -176,9 +186,9 @@ export class Tickcast {
     const handlers = (typeof handler === "function" ? { onMessage: handler } : handler) as SubscriptionHandlers<never>;
     let entry = this.#channels.get(channel);
     if (!entry) {
-      entry = { handlers: new Set(), lastSeq: undefined };
+      entry = { handlers: new Set(), lastSeq: undefined, epoch: undefined };
       this.#channels.set(channel, entry);
-      this.#send({ op: "sub", ch: channel });
+      this.#sendSubscribe(channel, entry);
     }
     entry.handlers.add(handlers);
 
@@ -272,8 +282,8 @@ export class Tickcast {
         this.#failures = 0;
         this.#setState("open");
         this.#startKeepalive(frame.ping_interval_s);
-        for (const channel of this.#channels.keys()) {
-          this.#send({ op: "sub", ch: channel });
+        for (const [name, channel] of this.#channels) {
+          this.#sendSubscribe(name, channel);
         }
         break;
       case "sub_ok": {
@@ -281,13 +291,22 @@ export class Tickcast {
         if (!channel) {
           break;
         }
-        if (channel.lastSeq !== undefined && frame.seq < channel.lastSeq) {
-          // The numbering started again, so nothing can be said about what
-          // was published in between.
+        const recovered = frame.recovered === true;
+        // The numbering started again if the epoch changed. A server from
+        // before epochs shows it only by counting from a lower number.
+        const restarted =
+          channel.epoch !== undefined && frame.epoch !== undefined
+            ? frame.epoch !== channel.epoch
+            : channel.lastSeq !== undefined && frame.seq < channel.lastSeq;
+        if (restarted && channel.lastSeq !== undefined) {
+          // Nothing can be said about what was published in between.
           channel.lastSeq = undefined;
           this.#each(channel, (handlers) => handlers.onGap?.({ channel: frame.ch, missed: undefined }));
         }
-        this.#each(channel, (handlers) => handlers.onSubscribed?.());
+        channel.epoch = frame.epoch;
+        // Recovered or not, what comes next is checked the same way: a
+        // message that does not follow the last one seen is a gap.
+        this.#each(channel, (handlers) => handlers.onSubscribed?.({ recovered }));
         break;
       }
       case "msg": {
@@ -362,6 +381,18 @@ export class Tickcast {
         void this.#open();
       }
     }, delay);
+  }
+
+  /**
+   * Subscribes, asking for what was missed if this client has been on the
+   * channel before. The server sends it when it still has it.
+   */
+  #sendSubscribe(name: string, channel: Channel): void {
+    if (channel.lastSeq !== undefined && channel.epoch !== undefined) {
+      this.#send({ op: "sub", ch: name, since: channel.lastSeq, epoch: channel.epoch });
+    } else {
+      this.#send({ op: "sub", ch: name });
+    }
   }
 
   #send(frame: ClientFrame): void {

@@ -188,7 +188,7 @@ fn subscribe(session: &mut Session, channel: &str, auth: Option<&str>) -> Vec<Fr
     }
 
     let budget = state.config.pusher_max_channels;
-    let joined = match session.join(&app.hub_key(channel), budget) {
+    let joined = match session.join(&app.hub_key(channel), budget, None) {
         Ok(joined) => joined,
         Err(refused) => {
             let message = match refused {

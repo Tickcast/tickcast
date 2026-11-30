@@ -71,6 +71,13 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_CHANNEL_BUFFER_SECS", default_value_t = 10)]
     pub channel_buffer_secs: u64,
 
+    /// Keep the message buffer of channels nobody is subscribed to, so that
+    /// a client that was a channel's only subscriber can still get what it
+    /// missed when it reconnects. It costs memory for every channel that is
+    /// published to.
+    #[arg(long, env = "TICKCAST_BUFFER_IDLE_CHANNELS")]
+    pub buffer_idle_channels: bool,
+
     /// What happens to a subscriber that falls behind a channel.
     #[arg(long, env = "TICKCAST_SLOW_CONSUMER", value_enum, default_value_t = SlowConsumer::Drop)]
     pub slow_consumer: SlowConsumer,
@@ -216,6 +223,7 @@ impl Config {
             retain_ttl: self.retain_ttl(),
             buffer_frames: self.channel_buffer,
             buffer_age: Duration::from_secs(self.channel_buffer_secs),
+            buffer_unwatched: self.buffer_idle_channels,
             max_channels: self.max_channels,
         }
     }

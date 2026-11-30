@@ -67,7 +67,7 @@ a few hours after the other servers and in the same way.
 ### What the numbers say
 
 - **Memory.** Tickcast holds an idle connection in the least resident
-  memory, 2.8 KB; Soketi needs 3.6 KB, Centrifugo 35 KB (27 KB tuned) and
+  memory, 2.9 KB; Soketi needs 3.6 KB, Centrifugo 35 KB (27 KB tuned) and
   Sockudo 236 KB (133 KB tuned). Counting everything charged to the
   container at 20,000 connections, Tickcast is at 6.7 KB per connection and
   Soketi at 10.9 KB; most of what is left is the kernel's memory for the
@@ -76,12 +76,12 @@ a few hours after the other servers and in the same way.
   saturated, every p99 is under 6 ms and the four are within a millisecond
   or two of each other; at 50,000 Sockudo's p99 is slightly lower than
   Tickcast's. At 200,000 one CPU is fully used by every server. Tickcast
-  still delivers with a median of 1.4 ms and a p99 of 127 ms; Centrifugo's
+  still delivers with a median of 1.5 ms and a p99 of 133 ms; Centrifugo's
   median is 140 ms; Sockudo and Soketi fall seconds behind. A saturated row
   moves a lot between sessions: in two earlier runs of the same Tickcast
   build that day this p99 was 200 to 380 ms.
 - **One hot channel.** Tickcast delivers everything at all three rates, with
-  a p99 of 60 ms at 200,000 deliveries per second and 69 ms at 800,000.
+  a p99 of 58 ms at 200,000 deliveries per second and 71 ms at 800,000.
   Centrifugo also delivers everything, with a p99 of 144 ms and 1.1 s.
   Sockudo and Soketi are overloaded from 200,000 and lose messages at
   800,000.
@@ -118,7 +118,7 @@ a few hours after the other servers and in the same way.
 
 | Server | Connections | Runs | Memory at start | Memory holding | Per connection | Container total per connection |
 |---|---|---|---|---|---|---|
-| tickcast | 20,000 | 3 | 5.0 MB (4.9 to 5.1) | 59.3 MB (59.2 to 59.5) | 2.78 KB | 6.67 KB (6.67 to 6.68) |
+| tickcast | 20,000 | 3 | 5.1 MB (5.0 to 5.1) | 60.7 MB (60.6 to 60.8) | 2.85 KB (2.84 to 2.86) | 6.74 KB (6.73 to 6.74) |
 | tickcast-pusher | 20,000 | 3 | 5.1 MB | 61.2 MB (61.0 to 61.2) | 2.88 KB (2.86 to 2.88) | 6.76 KB (6.76 to 6.77) |
 | centrifugo | 20,000 | 3 | 69.5 MB (69.1 to 69.7) | 753.1 MB (698.6 to 769.2) | 35.00 KB (32.20 to 35.85) | 40.66 KB (37.85 to 41.49) |
 | centrifugo-tuned | 20,000 | 3 | 69.8 MB (67.3 to 69.8) | 590.7 MB (590.1 to 610.8) | 26.77 KB (26.67 to 27.70) | 32.30 KB (32.30 to 33.34) |
@@ -132,10 +132,10 @@ a few hours after the other servers and in the same way.
 
 | Server | Rate | Deliveries/s offered | Runs | Delivered | p50 ms | p99 ms | p99.9 ms | Publisher behind, ms | Server CPUs busy | Generator CPUs busy |
 |---|---|---|---|---|---|---|---|---|---|---|
-| tickcast | 5 | 50,000 | 3 | 100.0% | 1.78 (1.65 to 1.85) | 2.52 (2.40 to 2.59) | 2.69 (2.57 to 2.76) | 2 | 31% (31 to 32) | 6% (6 to 7) |
-| tickcast | 10 | 100,000 | 3 | 100.0% | 1.49 (0.89 to 1.69) | 2.56 (1.91 to 2.74) | 2.99 (2.32 to 3.15) | 2 (1 to 2) | 45% (45 to 56) | 8% (8 to 13) |
-| tickcast | 20 | 200,000 | 3 | 100.0% | 1.36 (1.35 to 1.59) | 126.80 (121.10 to 138.19) | 250.48 (246.60 to 304.46) | 2 | 95% (94 to 96) | 15% (14 to 16) |
-| tickcast | 50 | 500,000 | 3 | 100.0% | 64.84 (55.29 to 93.75) | 377.65 (288.37 to 433.81) | 482.25 (410.22 to 514.61) | 9 (1 to 13) | 100% | 14% (12 to 18) |
+| tickcast | 5 | 50,000 | 3 | 100.0% | 1.29 (1.08 to 1.83) | 2.04 (1.83 to 2.56) | 2.26 (2.00 to 2.72) | 1 (1 to 2) | 33% (33 to 34) | 7% (7 to 8) |
+| tickcast | 10 | 100,000 | 3 | 100.0% | 1.03 (0.85 to 1.53) | 2.05 (1.86 to 2.27) | 2.42 (2.27 to 2.72) | 1 (1 to 2) | 59% (51 to 60) | 10% (10 to 11) |
+| tickcast | 20 | 200,000 | 3 | 100.0% | 1.49 (1.38 to 1.50) | 133.46 (126.98 to 133.61) | 266.66 (244.54 to 278.47) | 2 (2 to 4) | 98% (96 to 98) | 16% |
+| tickcast | 50 | 500,000 | 3 | 100.0% | 92.36 (91.92 to 94.49) | 417.44 (416.07 to 431.50) | 484.86 (468.16 to 509.73) | 22 (21 to 30) | 100% | 12% (11 to 13) |
 | tickcast-pusher | 5 | 50,000 | 3 | 100.0% | 1.19 (1.00 to 1.60) | 1.94 (1.78 to 2.36) | 2.21 (1.95 to 2.79) | 2 (1 to 2) | 34% (34 to 36) | 13% (11 to 17) |
 | tickcast-pusher | 10 | 100,000 | 3 | 100.0% | 1.26 (1.04 to 1.51) | 2.20 (2.00 to 2.47) | 2.60 (2.39 to 2.97) | 2 (1 to 2) | 55% (55 to 64) | 17% (17 to 19) |
 | tickcast-pusher | 20 | 200,000 | 3 | 100.0% | 2.23 (1.72 to 2.37) | 220.36 (124.74 to 313.98) | 337.53 (250.21 to 546.73) | 3 (2 to 4) | 99% (98 to 100) | 17% (12 to 20) |
@@ -159,9 +159,9 @@ Rate is messages per second per channel. Latency runs from the time a message wa
 
 | Server | Rate | Deliveries/s offered | Runs | Delivered | p50 ms | p99 ms | p99.9 ms | Publisher behind, ms | Server CPUs busy | Generator CPUs busy |
 |---|---|---|---|---|---|---|---|---|---|---|
-| tickcast | 5 | 50,000 | 3 | 100.0% | 33.67 (32.69 to 33.92) | 68.43 (67.35 to 69.53) | 71.73 (71.05 to 73.04) | 2 (1 to 2) | 33% (33 to 34) | 4% (4 to 5) |
-| tickcast | 20 | 200,000 | 3 | 100.0% | 24.75 (24.45 to 24.94) | 60.07 (57.90 to 61.18) | 74.03 (69.15 to 74.38) | 1 (1 to 2) | 91% (91 to 92) | 14% (14 to 15) |
-| tickcast | 80 | 800,000 | 3 | 100.0% | 29.49 (28.83 to 29.51) | 69.47 (68.70 to 70.84) | 87.78 (87.29 to 103.13) | 1 | 100% | 16% (16 to 18) |
+| tickcast | 5 | 50,000 | 3 | 100.0% | 34.35 (33.44 to 34.71) | 69.64 (69.27 to 69.90) | 72.69 (72.43 to 75.26) | 1 | 34% (33 to 35) | 5% |
+| tickcast | 20 | 200,000 | 3 | 100.0% | 25.10 (24.95 to 25.47) | 58.01 (57.73 to 58.81) | 70.64 (69.71 to 71.35) | 2 (1 to 3) | 93% | 16% (15 to 16) |
+| tickcast | 80 | 800,000 | 3 | 100.0% | 29.93 (29.68 to 30.13) | 70.79 (68.89 to 77.96) | 91.95 (89.77 to 117.80) | 1 | 100% | 18% (17 to 18) |
 | tickcast-pusher | 5 | 50,000 | 3 | 100.0% | 32.99 (32.92 to 33.21) | 66.98 (66.35 to 67.05) | 69.75 (69.25 to 85.39) | 1 (1 to 2) | 32% (31 to 33) | 7% (6 to 12) |
 | tickcast-pusher | 20 | 200,000 | 3 | 100.0% | 26.49 (26.19 to 28.59) | 60.11 (59.41 to 65.57) | 69.26 (68.11 to 70.42) | 2 (1 to 2) | 97% (96 to 98) | 21% (18 to 21) |
 | tickcast-pusher | 80 | 800,000 | 3 | 100.0% | 31.16 (30.97 to 31.43) | 70.73 (70.45 to 72.07) | 99.38 (93.82 to 100.17) | 1 (1 to 2) | 100% | 22% (21 to 24) |
