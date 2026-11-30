@@ -60,6 +60,8 @@ Measured on 2026-11-30 with Tickcast built from `main` at `ed80b6e` (after
 - **Generator:** pinned to four other cores and their hyper-threads
   (3-6, 11-14), same machine, loopback.
 - **Runs:** three per row, 10 seconds each for tests B and C.
+- **Raw results:** `bench/results/2026-11-30-ryzen-7800x3d.jsonl`. The
+  tables below are `bench/report.py` run on that file.
 
 ### What the numbers say
 
