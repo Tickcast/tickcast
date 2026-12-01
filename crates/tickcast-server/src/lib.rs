@@ -86,18 +86,33 @@ impl Server {
             None => {}
         }
 
+        // Watched from the start, so that a server still loading its
+        // cluster's channels stops when asked.
+        tokio::spawn(async move {
+            shutdown.await;
+            tracing::info!("shutting down");
+            // Wakes every connection task so the server can drain.
+            let _ = shutdown_tx.send(true);
+        });
+        let mut stopping = state.shutdown.clone();
+
         match &config.cluster_redis_url {
             #[cfg(feature = "redis")]
             Some(url) => {
                 let cluster = std::sync::Arc::new(cluster::Cluster::connect(config, url).await?);
                 let _ = state.cluster.set(cluster.clone());
-                let (ready, loaded) = tokio::sync::oneshot::channel();
+                let (ready, caught_up) = tokio::sync::oneshot::channel();
                 tokio::spawn(cluster::follow(state.clone(), cluster, ready));
                 // Connections are taken only once every channel's last value
                 // is here, so that no client is told a channel is empty.
                 tracing::info!("loading the cluster's channels");
-                if loaded.await.is_err() {
-                    return Ok(());
+                tokio::select! {
+                    caught_up = caught_up => match caught_up {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => anyhow::bail!("cannot follow the cluster: {error}"),
+                        Err(_) => return Ok(()),
+                    },
+                    _ = stopping.wait_for(|stop| *stop) => return Ok(()),
                 }
             }
             #[cfg(not(feature = "redis"))]
@@ -110,10 +125,7 @@ impl Server {
         tracing::info!(addr = %listener.local_addr()?, "tickcast listening");
         let router = http::router(state.clone());
         let stop = async move {
-            shutdown.await;
-            tracing::info!("shutting down");
-            // Wakes every connection task so the server can drain.
-            let _ = shutdown_tx.send(true);
+            let _ = stopping.wait_for(|stop| *stop).await;
         };
         accept::run(listener, router, state, stop).await;
         Ok(())

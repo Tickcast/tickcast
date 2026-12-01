@@ -120,9 +120,10 @@ spec:
               port: http
             periodSeconds: 2
             failureThreshold: 150
+          # Not ready while a clustered replica has lost the cluster's bus.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             periodSeconds: 5
           livenessProbe:

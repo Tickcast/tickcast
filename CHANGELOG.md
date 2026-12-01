@@ -59,8 +59,14 @@ All notable changes to this project are documented here. The format follows
   and epoch, so a client that moves to another server recovers what it
   missed. Each channel's last value is kept in Redis and loaded by a server
   before it takes connections. A server keeps working through a Redis
-  restart, refusing publishes (HTTP 503) only while Redis is away. The Helm
-  chart's `cluster.enabled` runs several replicas this way.
+  restart, refusing publishes (HTTP 503) only while Redis is away, and
+  never reuses a sequence number when Redis comes back with older data. A
+  server that stops hearing the cluster's heartbeats reconnects and
+  reloads. The Helm chart's `cluster.enabled` runs several replicas this way.
+- `/readyz`, which answers 503 while a clustered server is not following the
+  cluster, and the metrics `tickcast_cluster_following` and
+  `tickcast_cluster_stale_messages_total`. The Helm chart's readiness probe
+  uses `/readyz`.
 - In a cluster, `sub_ok` carries epoch 0 for a channel the server has not
   seen a message on yet, and a client whose channel's numbering starts over
   is closed with code 1012 so that it subscribes again. The JavaScript client

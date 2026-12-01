@@ -144,7 +144,13 @@ need beyond this list; they are planned.
 Pusher channels are shared between servers like Tickcast's own: an event
 triggered through any server's API reaches the clients of all of them, and
 `socket_id` keeps it from the one connection it names, on whichever server
-that connection is.
+that connection is. Servers of different Pusher applications can share a
+cluster's Redis; each delivers only its own application's events.
+
+One difference: a request that sends an event to several channels, or a
+batch, is checked in full before anything is sent, but if the cluster's Redis
+goes away halfway through, the answer is 503 and the events already sent stay
+sent. Retrying the request can then deliver those twice.
 
 ## Pusher and Tickcast channels are separate
 

@@ -95,6 +95,11 @@ impl App {
         self.ids.hash_one(conn.get()).max(1)
     }
 
+    /// The application's id.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
     /// A socket id: two numbers joined by a dot, the form Pusher's libraries
     /// check for.
     pub(crate) fn socket_id(&self, socket: u64) -> String {

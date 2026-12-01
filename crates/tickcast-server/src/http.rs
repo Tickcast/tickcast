@@ -27,6 +27,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/v1/ws", get(native::upgrade))
         .route("/v1/publish", post(publish))
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(metrics));
     if state.pusher.is_some() {
         // The paths Pusher's client and server libraries use.
@@ -146,6 +147,20 @@ async fn publish(
     }))
 }
 
+/// Whether the server delivers everything published; in a cluster, not
+/// while it has lost the cluster's bus. Load balancers should send clients
+/// elsewhere meanwhile; `/healthz` stays up, as the process is fine.
+async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
+    if state.is_ready() {
+        (StatusCode::OK, "ready")
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not following the cluster bus",
+        )
+    }
+}
+
 async fn healthz() -> &'static str {
     "ok"
 }
@@ -223,7 +238,26 @@ async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ];
 
     let mut body = String::with_capacity(1024);
-    for (name, kind, help, value) in series {
+    #[cfg(feature = "redis")]
+    let cluster = state.cluster.get().map(|cluster| {
+        [
+            (
+                "tickcast_cluster_following",
+                "gauge",
+                "1 while this server follows the cluster's bus.",
+                u64::from(cluster.is_following()),
+            ),
+            (
+                "tickcast_cluster_stale_messages_total",
+                "counter",
+                "Messages from the cluster numbered below what this server had delivered.",
+                cluster.stale_messages(),
+            ),
+        ]
+    });
+    #[cfg(not(feature = "redis"))]
+    let cluster: Option<[(&str, &str, &str, u64); 0]> = None;
+    for (name, kind, help, value) in series.into_iter().chain(cluster.into_iter().flatten()) {
         // Writing to a String cannot fail.
         let _ = writeln!(
             body,
