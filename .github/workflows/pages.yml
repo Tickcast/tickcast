@@ -1,0 +1,63 @@
+# Publishes the website in docs/ to GitHub Pages.
+#
+# Off until it is switched on, so main does not fail before Pages exists:
+#   1. Settings > Pages > Build and deployment > Source: GitHub Actions.
+#   2. Settings > Secrets and variables > Actions > Variables:
+#      SITE_DEPLOY = true.
+# The site is then at https://tickcast.github.io/tickcast/. For a domain of
+# its own, also set the variable SITE_BASE = / and the domain under Pages.
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/**
+      - README.md
+      - clients/js/README.md
+      - assets/**
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: vars.SITE_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - uses: actions/configure-pages@v6
+      - run: npm ci
+      - run: npm run build
+        env:
+          SITE_BASE: ${{ vars.SITE_BASE || '/tickcast/' }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs/.vitepress/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

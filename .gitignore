@@ -12,3 +12,8 @@ bench-results*.jsonl
 
 # Binaries staged for Dockerfile.release.
 /dist
+
+# Website (docs/), built with VitePress.
+/docs/node_modules
+/docs/.vitepress/dist
+/docs/.vitepress/cache

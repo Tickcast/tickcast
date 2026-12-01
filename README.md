@@ -236,6 +236,8 @@ Swift and Kotlin are on the [roadmap](#roadmap).
 
 ## Configuration
 
+<!-- The website's Configuration page includes this region. -->
+<!-- #region configuration -->
 Every flag has an environment variable. `tickcast --help` is the full reference.
 
 | Flag | Environment | Default | Meaning |
@@ -266,6 +268,8 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--max-channels` | `TICKCAST_MAX_CHANNELS` | `1000000` | Channels held in memory |
 | `--max-payload-bytes` | `TICKCAST_MAX_PAYLOAD_BYTES` | `65536` | Largest published payload |
 | `--ping-interval-secs` | `TICKCAST_PING_INTERVAL_SECS` | `25` | Keepalive period |
+
+<!-- #endregion configuration -->
 
 ## Layout
 

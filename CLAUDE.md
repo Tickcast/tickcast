@@ -31,6 +31,13 @@ release image from the binaries the release workflow built. Keep their final
 stages the same. The Helm chart is in `deploy/helm/tickcast`; CI installs it in
 a kind cluster and runs `deploy/smoke.mjs` through it.
 
+`docs/` is also the website, built with VitePress (`cd docs && npm ci &&
+npm run build`; config in `docs/.vitepress/config.mts`). Keep links in
+`docs/` relative so they work on GitHub too: the build turns links to files
+outside `docs/` into GitHub links and fails on any that do not exist. The
+Configuration page includes the README's table through the `configuration`
+region; keep its markers when editing the table.
+
 ## Commands
 
 ```sh
