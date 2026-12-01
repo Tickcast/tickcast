@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::auth::api_key_matches;
-use crate::state::AppState;
+use crate::state::{AppState, PublishError};
 use crate::{native, pusher};
 
 /// Room for the JSON envelope around a maximum-size payload.
@@ -74,6 +74,18 @@ enum ApiError {
     PayloadTooLarge(usize),
     #[error(transparent)]
     Channel(#[from] tickcast_protocol::ChannelError),
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+impl From<PublishError> for ApiError {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::Channel(invalid) => Self::Channel(invalid),
+            #[cfg(feature = "redis")]
+            PublishError::Cluster(unavailable) => Self::Unavailable(unavailable.to_string()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -87,6 +99,7 @@ impl IntoResponse for ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::BadBody(_) | Self::Channel(_) => StatusCode::BAD_REQUEST,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         };
         let body = ErrorBody {
             error: self.to_string(),
@@ -126,7 +139,7 @@ async fn publish(
     if request.data.get().len() > limit {
         return Err(ApiError::PayloadTooLarge(limit));
     }
-    let outcome = state.publish(&request.channel, request.data)?;
+    let outcome = state.publish_api(&request.channel, request.data).await?;
     Ok(Json(PublishResponse {
         seq: outcome.seq,
         subscribers: outcome.subscribers,

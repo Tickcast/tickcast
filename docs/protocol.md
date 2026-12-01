@@ -99,6 +99,16 @@ Error codes: `bad_request`, `invalid_channel`, `forbidden`, `limit_exceeded`.
   answer pings automatically.
 - **Shutdown.** On graceful shutdown the server closes with code 1001;
   clients should reconnect with backoff.
+- **Renumbering.** In a cluster (several servers sharing channels), a
+  channel's numbering can start over while a client is on it, if the
+  cluster's Redis lost the channel's state. The server then closes the
+  connection with code 1012 and reason `channel renumbered`; the client
+  reconnects, subscribes again and gets the new epoch in `sub_ok`.
+- **Epoch 0.** In a cluster, a `sub_ok` for a channel the server has never
+  seen a message on carries epoch 0: "not numbered yet". The first message
+  that arrives brings the real numbering. A subscription under epoch 0 cannot
+  be resumed; a client that had messages under another epoch should treat
+  epoch 0 as a gap of unknown size.
 
 ## Recovery
 
@@ -159,7 +169,10 @@ The key is checked before the body is read.
 ```
 
 `subscribers` is how many connections were subscribed to the channel when
-the message was published. Whether each of them receives it depends on how
+the message was published, on the server that took the request: in a
+cluster, the other servers' subscribers are not counted, though they receive
+the message too. A request the cluster cannot take, because its Redis is
+unreachable, gets 503. Whether each of them receives it depends on how
 well it keeps up; the server's `tickcast_messages_dropped_total` and
 `tickcast_messages_conflated_total` metrics count what was missed. A `seq`
 of 0 means nobody was subscribed and retention is off.
@@ -169,3 +182,4 @@ of 0 means nobody was subscribed and retention is off.
 | 400 | Malformed body or invalid channel name |
 | 401 | Missing or wrong API key |
 | 413 | Payload too large |
+| 503 | In a cluster: its Redis cannot be reached; publish again |

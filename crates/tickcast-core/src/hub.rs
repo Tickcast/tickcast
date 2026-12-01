@@ -28,7 +28,8 @@ pub enum SlowConsumerPolicy {
     /// the oldest one still there.
     #[default]
     Drop,
-    /// [`Hub::drain`] reports [`Lagged`] so the connection can be closed.
+    /// [`Hub::drain`] reports [`DrainError::Lagged`] so the connection can
+    /// be closed.
     Disconnect,
     /// Whenever more than one frame is waiting, it gets only the newest.
     Conflate,
@@ -56,6 +57,11 @@ pub struct HubConfig {
     /// [`Resume`] where it stopped, at the cost of memory for every channel
     /// that is published to.
     pub buffer_unwatched: bool,
+    /// Sequence numbers and epochs come from outside, through
+    /// [`Hub::publish_sequenced`], as when several servers share them. A
+    /// channel this hub creates for a subscriber then has epoch 0, "not
+    /// numbered yet", until its first message arrives.
+    pub external_sequence: bool,
 }
 
 impl Default for HubConfig {
@@ -68,6 +74,7 @@ impl Default for HubConfig {
             buffer_frames: 256,
             buffer_age: Duration::from_secs(10),
             buffer_unwatched: false,
+            external_sequence: false,
         }
     }
 }
@@ -83,10 +90,19 @@ pub enum HubError {
     AlreadySubscribed,
 }
 
-/// A subscriber fell too far behind under [`SlowConsumerPolicy::Disconnect`].
+/// Why [`Hub::drain`] cannot carry on with a subscription.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("subscriber fell behind the channel's buffer")]
-pub struct Lagged;
+pub enum DrainError {
+    /// The subscriber fell too far behind under
+    /// [`SlowConsumerPolicy::Disconnect`].
+    #[error("subscriber fell behind the channel's buffer")]
+    Lagged,
+    /// The channel's numbering started over while the subscriber was on it,
+    /// so the sequence numbers it has seen mean nothing any more. It has to
+    /// subscribe again. Only with [`HubConfig::external_sequence`].
+    #[error("the channel's sequence numbers started over")]
+    Renumbered,
+}
 
 /// Where a subscriber that was here before stopped reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +121,9 @@ pub struct Subscribed<F> {
     pub seq: u64,
     /// Identifies this run of the channel's sequence numbers. It changes
     /// when the channel is forgotten and created again, and with every
-    /// restart, which are the times the numbers start over.
+    /// restart, which are the times the numbers start over. 0 means the
+    /// channel is not numbered yet (see [`HubConfig::external_sequence`]); a
+    /// subscription under epoch 0 cannot be resumed.
     pub epoch: u64,
     /// The retained last frame, if retention is on and one exists. `None`
     /// when `recovered`: the subscriber is about to read it with the rest.
@@ -136,6 +154,10 @@ struct Entry<F> {
 
 /// The recent history of a channel.
 struct Log<F> {
+    /// The run of numbers `head` belongs to.
+    epoch: u64,
+    /// The first sequence number of that run this hub received.
+    start: u64,
     /// Sequence number of the newest frame ever published; 0 before the first.
     head: u64,
     /// The newest frames, oldest first. The last one has sequence `head`.
@@ -154,8 +176,8 @@ impl<F> Log<F> {
 
 struct Channel<F> {
     name: Arc<str>,
-    /// See [`Subscribed::epoch`].
-    epoch: u64,
+    /// Copy of `Log::epoch` that subscribers can read without the lock.
+    epoch: AtomicU64,
     /// Copy of `Log::head` that subscribers can read without the lock.
     head: AtomicU64,
     log: RwLock<Log<F>>,
@@ -187,6 +209,8 @@ fn write<T>(rwlock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 pub struct Subscription<F> {
     channel: Arc<Channel<F>>,
     conn: ConnId,
+    /// The epoch `cursor` belongs to.
+    epoch: u64,
     /// Sequence number of the last frame handed to the subscriber.
     cursor: u64,
 }
@@ -204,7 +228,7 @@ impl<F> Subscription<F> {
 
     /// The channel's epoch; see [`Subscribed::epoch`].
     pub fn epoch(&self) -> u64 {
-        self.channel.epoch
+        self.channel.epoch.load(Ordering::Acquire)
     }
 }
 
@@ -331,7 +355,8 @@ impl<F: Clone> Hub<F> {
                 // has been dropped from the log.
                 let cursor = resume
                     .filter(|resume| {
-                        resume.epoch == entry.epoch
+                        resume.epoch == log.epoch
+                            && resume.epoch != 0
                             && resume.since <= log.head
                             && resume.since + 1 >= log.oldest()
                     })
@@ -344,7 +369,7 @@ impl<F: Clone> Hub<F> {
                     .map(|newest| newest.frame.clone());
                 let subscribed = Subscribed {
                     seq: log.head,
-                    epoch: entry.epoch,
+                    epoch: log.epoch,
                     last,
                     recovered: cursor.is_some(),
                 };
@@ -358,6 +383,7 @@ impl<F: Clone> Hub<F> {
             }
             let subscription = Subscription {
                 cursor,
+                epoch: subscribed.epoch,
                 channel: entry,
                 conn,
             };
@@ -403,13 +429,72 @@ impl<F: Clone> Hub<F> {
         retained: bool,
         encode: impl FnOnce(u64) -> F,
     ) -> PublishOutcome {
+        self.append(channel, retained, |log| Some(log.head + 1), encode)
+    }
+
+    /// Publishes a message whose sequence number and epoch were assigned
+    /// elsewhere, as when several servers share them; see
+    /// [`HubConfig::external_sequence`].
+    ///
+    /// A message the channel already has (same epoch, `seq` not past the
+    /// newest) is ignored. One that skips numbers means messages were missed
+    /// on the way here: the channel's log starts again at it, and
+    /// subscribers that were behind find, when they read, that they lost
+    /// messages. A new epoch starts the log again too; subscribers that were
+    /// reading under the old one get [`DrainError::Renumbered`], except those
+    /// that subscribed before the channel had any number, which simply
+    /// continue under the new one.
+    pub fn publish_sequenced(
+        &self,
+        channel: &str,
+        epoch: u64,
+        seq: u64,
+        retained: bool,
+        encode: impl FnOnce(u64) -> F,
+    ) -> PublishOutcome {
+        if epoch == 0 || seq == 0 {
+            return PublishOutcome {
+                seq: 0,
+                subscribers: 0,
+            };
+        }
+        self.append(
+            channel,
+            retained,
+            |log| {
+                if log.epoch == epoch && seq <= log.head {
+                    return None;
+                }
+                if log.epoch != epoch || seq > log.head + 1 {
+                    // The log holds one unbroken run of numbers, so it starts
+                    // again at this message.
+                    log.epoch = epoch;
+                    log.frames.clear();
+                    log.head = seq - 1;
+                }
+                Some(seq)
+            },
+            encode,
+        )
+    }
+
+    /// Appends a frame to `channel`. `number` picks its sequence number, and
+    /// may change the log to make room for it, or return `None` to append
+    /// nothing.
+    fn append(
+        &self,
+        channel: &str,
+        retained: bool,
+        number: impl FnOnce(&mut Log<F>) -> Option<u64>,
+        encode: impl FnOnce(u64) -> F,
+    ) -> PublishOutcome {
         const NOT_PUBLISHED: PublishOutcome = PublishOutcome {
             seq: 0,
             subscribers: 0,
         };
         self.stats.published.fetch_add(1, Ordering::Relaxed);
 
-        let mut encode = Some(encode);
+        let mut todo = Some((number, encode));
         loop {
             let entry = match self.lookup(channel) {
                 Some(entry) => entry,
@@ -429,13 +514,33 @@ impl<F: Clone> Hub<F> {
                     continue;
                 }
                 // Only reached once: every earlier pass ended at `continue`.
-                let Some(encode) = encode.take() else {
+                let Some((number, encode)) = todo.take() else {
                     return NOT_PUBLISHED;
                 };
-                let seq = log.head + 1;
                 // Before the log is touched: `encode` is the caller's code,
-                // and if it panics the log must be as it was.
+                // and if it panics the log must be as it was. `number` only
+                // looks at the log here, on a copy of what it may change.
+                let (epoch, head) = (log.epoch, log.head);
+                let mut probe = Log {
+                    epoch,
+                    start: log.start,
+                    head,
+                    frames: VecDeque::new(),
+                    closed: false,
+                };
+                let Some(seq) = number(&mut probe) else {
+                    return NOT_PUBLISHED;
+                };
                 let frame = encode(seq);
+                if probe.epoch != epoch {
+                    log.start = seq;
+                    entry.epoch.store(probe.epoch, Ordering::Release);
+                }
+                if (probe.epoch, probe.head) != (epoch, head) {
+                    log.epoch = probe.epoch;
+                    log.head = probe.head;
+                    log.frames.clear();
+                }
                 let now = Instant::now();
                 log.head = seq;
                 log.frames.push_back(Entry {
@@ -476,21 +581,33 @@ impl<F: Clone> Hub<F> {
     ///
     /// This is where a slow subscriber meets the configured policy: frames
     /// the channel no longer keeps are skipped, or everything but the newest
-    /// is skipped, or [`Lagged`] is returned.
+    /// is skipped, or [`DrainError::Lagged`] is returned.
     pub fn drain(
         &self,
         subscription: &mut Subscription<F>,
         limit: usize,
         mut push: impl FnMut(F),
-    ) -> Result<bool, Lagged> {
+    ) -> Result<bool, DrainError> {
         let channel = &subscription.channel;
-        if channel.head.load(Ordering::Acquire) == subscription.cursor {
+        if channel.head.load(Ordering::Acquire) == subscription.cursor
+            && channel.epoch.load(Ordering::Acquire) == subscription.epoch
+        {
             return Ok(false);
         }
 
         let (mut dropped, mut conflated, mut taken) = (0u64, 0u64, 0u64);
         let more = {
             let log = read(&channel.log);
+            if log.epoch != subscription.epoch {
+                if subscription.epoch != 0 {
+                    return Err(DrainError::Renumbered);
+                }
+                // It subscribed before the channel had numbers, so it has
+                // seen none: it starts with the first message of the run,
+                // and if that is gone, it is behind like anyone else.
+                subscription.epoch = log.epoch;
+                subscription.cursor = log.start - 1;
+            }
             // `head + 1` when the channel keeps nothing at the moment.
             let oldest = log.oldest();
             let mut next = subscription.cursor + 1;
@@ -500,7 +617,7 @@ impl<F: Clone> Hub<F> {
                 match self.config.slow_consumer {
                     SlowConsumerPolicy::Disconnect => {
                         self.stats.kicked.fetch_add(1, Ordering::Relaxed);
-                        return Err(Lagged);
+                        return Err(DrainError::Lagged);
                     }
                     SlowConsumerPolicy::Drop => dropped = gone,
                     SlowConsumerPolicy::Conflate => conflated = gone,
@@ -570,6 +687,21 @@ impl<F: Clone> Hub<F> {
         expired
     }
 
+    /// The epoch and sequence number of `channel`'s newest message, if this
+    /// hub has numbered it.
+    pub fn numbering(&self, channel: &str) -> Option<(u64, u64)> {
+        let entry = self.lookup(channel)?;
+        let epoch = entry.epoch.load(Ordering::Acquire);
+        let head = entry.head.load(Ordering::Acquire);
+        (epoch != 0 && head != 0).then_some((epoch, head))
+    }
+
+    /// How many subscribers `channel` has at the moment.
+    pub fn subscribers(&self, channel: &str) -> u64 {
+        self.lookup(channel)
+            .map_or(0, |entry| lock(&entry.wakers).len() as u64)
+    }
+
     /// Returns the current counters.
     pub fn stats(&self) -> StatsSnapshot {
         self.stats.snapshot()
@@ -590,12 +722,19 @@ impl<F: Clone> Hub<F> {
             .or_insert_with(|| {
                 self.stats.channels.fetch_add(1, Ordering::Relaxed);
                 let created = self.created.fetch_add(1, Ordering::Relaxed);
+                let epoch = if self.config.external_sequence {
+                    0
+                } else {
+                    // Never zero, which means "not numbered yet".
+                    (self.epochs.hash_one(created) & EPOCH_MASK).max(1)
+                };
                 Arc::new(Channel {
                     name,
-                    // Never zero, which a client may use for "none".
-                    epoch: (self.epochs.hash_one(created) & EPOCH_MASK).max(1),
+                    epoch: AtomicU64::new(epoch),
                     head: AtomicU64::new(0),
                     log: RwLock::new(Log {
+                        epoch,
+                        start: 1,
                         head: 0,
                         frames: VecDeque::new(),
                         closed: false,
@@ -683,7 +822,7 @@ mod tests {
         hub: &Hub<u64>,
         subscription: &mut Subscription<u64>,
         limit: usize,
-    ) -> Result<Vec<u64>, Lagged> {
+    ) -> Result<Vec<u64>, DrainError> {
         let mut frames = Vec::new();
         while hub.drain(subscription, limit, |frame| frames.push(frame))? {}
         Ok(frames)
@@ -844,7 +983,7 @@ mod tests {
         for _ in 0..4 {
             hub.publish("odds", |seq| seq);
         }
-        assert_eq!(read_all(&hub, &mut slow, 64), Err(Lagged));
+        assert_eq!(read_all(&hub, &mut slow, 64), Err(DrainError::Lagged));
         assert_eq!(hub.stats().kicked, 1);
     }
 
@@ -1168,6 +1307,109 @@ mod tests {
         assert_ne!(
             join(&super::Hub::new(HubConfig::default()), "odds").1.epoch,
             after.epoch
+        );
+    }
+
+    fn sequenced() -> Hub<u64> {
+        hub(HubConfig {
+            external_sequence: true,
+            ..HubConfig::default()
+        })
+    }
+
+    const E: u64 = 4242;
+
+    #[test]
+    fn hubs_fed_the_same_numbers_let_a_subscriber_resume_on_either() {
+        let (a, b) = (sequenced(), sequenced());
+        let (_watcher_a, _) = join(&a, "odds");
+        let (_watcher_b, _) = join(&b, "odds");
+        let (mut on_a, _) = join(&a, "odds");
+        for hub in [&a, &b] {
+            hub.publish_sequenced("odds", E, 1, true, |seq| seq);
+        }
+        assert_eq!(read_all(&a, &mut on_a, 64), Ok(vec![1]));
+        a.unsubscribe(on_a);
+        // Hub a goes away; hub b keeps receiving.
+        for seq in [2, 3] {
+            b.publish_sequenced("odds", E, seq, true, |seq| seq);
+        }
+
+        let resume = Resume { epoch: E, since: 1 };
+        let (mut on_b, subscribed, _) = rejoin(&b, "odds", resume);
+
+        assert!(subscribed.recovered);
+        assert_eq!((subscribed.epoch, subscribed.seq), (E, 3));
+        assert_eq!(read_all(&b, &mut on_b, 64), Ok(vec![2, 3]));
+    }
+
+    #[test]
+    fn a_message_received_twice_is_kept_once() {
+        let hub = sequenced();
+        let (mut subscription, _) = join(&hub, "odds");
+        hub.publish_sequenced("odds", E, 1, true, |seq| seq);
+        let again = hub.publish_sequenced("odds", E, 1, true, |_| 999);
+
+        assert_eq!(again.seq, 0);
+        assert_eq!(read_all(&hub, &mut subscription, 64), Ok(vec![1]));
+    }
+
+    #[test]
+    fn a_skip_in_the_numbers_shows_up_as_lost_messages() {
+        let hub = sequenced();
+        let (_watcher, _) = join(&hub, "odds");
+        let (mut reader, _) = join(&hub, "odds");
+        let (mut slow, _) = join(&hub, "odds");
+        hub.publish_sequenced("odds", E, 1, true, |seq| seq);
+        assert_eq!(read_all(&hub, &mut reader, 64), Ok(vec![1]));
+        // 2 and 3 never reached this hub.
+        hub.publish_sequenced("odds", E, 4, true, |seq| seq);
+
+        // Each subscriber is told about what it did not get: 2 and 3 for
+        // the one that read 1, and 1 as well for the one that had not.
+        assert_eq!(read_all(&hub, &mut reader, 64), Ok(vec![4]));
+        assert_eq!(hub.stats().dropped, 2);
+        assert_eq!(read_all(&hub, &mut slow, 64), Ok(vec![4]));
+        assert_eq!(hub.stats().dropped, 5);
+        // Nothing before the skip can be recovered: the log starts at 4.
+        let (_, subscribed, _) = rejoin(&hub, "odds", Resume { epoch: E, since: 1 });
+        assert!(!subscribed.recovered);
+    }
+
+    #[test]
+    fn a_channel_known_only_by_name_takes_the_numbers_of_its_first_message() {
+        let hub = sequenced();
+        let (mut early, subscribed) = join(&hub, "odds");
+        assert_eq!((subscribed.epoch, subscribed.seq), (0, 0));
+
+        // Numbering began elsewhere, before this hub knew the channel.
+        hub.publish_sequenced("odds", E, 7, true, |seq| seq);
+        hub.publish_sequenced("odds", E, 8, true, |seq| seq);
+
+        assert_eq!(read_all(&hub, &mut early, 64), Ok(vec![7, 8]));
+        assert_eq!(early.epoch(), E);
+        // Epoch 0 promises nothing, so it cannot be resumed from.
+        let (_, refused, _) = rejoin(&hub, "odds", Resume { epoch: 0, since: 0 });
+        assert!(!refused.recovered);
+    }
+
+    #[test]
+    fn a_subscriber_whose_numbers_start_over_must_subscribe_again() {
+        let hub = sequenced();
+        let (mut subscription, _) = join(&hub, "odds");
+        hub.publish_sequenced("odds", E, 1, true, |seq| seq);
+        assert_eq!(read_all(&hub, &mut subscription, 64), Ok(vec![1]));
+
+        hub.publish_sequenced("odds", E + 1, 1, true, |seq| seq * 100);
+
+        assert_eq!(
+            read_all(&hub, &mut subscription, 64),
+            Err(DrainError::Renumbered)
+        );
+        let (_, subscribed) = join(&hub, "odds");
+        assert_eq!(
+            (subscribed.epoch, subscribed.seq, subscribed.last),
+            (E + 1, 1, Some(100))
         );
     }
 

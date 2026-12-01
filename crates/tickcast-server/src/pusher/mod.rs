@@ -17,15 +17,27 @@ use sha2::Sha256;
 use tickcast_core::ConnId;
 
 use crate::config::Config;
+use crate::state::Frame;
 
 /// Close code Pusher clients take as "this application does not exist here;
 /// do not reconnect".
 pub(crate) const CLOSE_UNKNOWN_APP: u16 = 4001;
+/// Close code Pusher clients take as "reconnect now".
+pub(crate) const CLOSE_RECONNECT: u16 = 4200;
 /// Close code Pusher clients take as "full at the moment; try again later".
 pub(crate) const CLOSE_OVER_CAPACITY: u16 = 4100;
 
 /// Longest channel name Pusher accepts.
 const MAX_CHANNEL_LEN: usize = 164;
+
+/// The frame of an application event on `channel`.
+pub(crate) fn frame(event: &str, channel: &str, data: &str) -> Frame {
+    socket::encode(&socket::Event {
+        event,
+        channel: Some(channel),
+        data,
+    })
+}
 
 /// The Pusher application this server answers for.
 pub(crate) struct App {

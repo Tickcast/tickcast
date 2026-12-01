@@ -57,6 +57,22 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_REDIS_URL", hide_env_values = true)]
     pub redis_url: Option<String>,
 
+    /// Redis that this server shares its channels through with others. Every
+    /// server given the same Redis and --cluster-prefix delivers every
+    /// message, with the same sequence numbers, so clients can move between
+    /// them. A message can be published to any of them.
+    #[arg(long, env = "TICKCAST_CLUSTER_REDIS_URL", hide_env_values = true)]
+    pub cluster_redis_url: Option<String>,
+
+    /// Prefix of every Redis key and channel the cluster uses, so that
+    /// several clusters can share one Redis.
+    #[arg(
+        long,
+        env = "TICKCAST_CLUSTER_PREFIX",
+        default_value = "tickcast:cluster:"
+    )]
+    pub cluster_prefix: String,
+
     /// Redis channels with this prefix are forwarded; the prefix is stripped.
     #[arg(long, env = "TICKCAST_REDIS_PREFIX", default_value = "tickcast:")]
     pub redis_prefix: String,
@@ -150,6 +166,16 @@ impl Config {
                 "--api-key (TICKCAST_API_KEY) is required; pass --dev to leave publishing open"
             );
         }
+        // Every server would receive the same Redis message and number it on
+        // its own; in a cluster, messages are published through the API.
+        anyhow::ensure!(
+            self.cluster_redis_url.is_none() || self.redis_url.is_none(),
+            "--redis-url cannot be combined with --cluster-redis-url; in a cluster, publish through the HTTP API of any server"
+        );
+        anyhow::ensure!(
+            self.cluster_redis_url.as_deref() != Some(""),
+            "--cluster-redis-url must not be empty"
+        );
         // An empty secret would be accepted as a real one: tokens signed with
         // an empty key, or an empty bearer key, would then be valid.
         anyhow::ensure!(
@@ -224,6 +250,7 @@ impl Config {
             buffer_frames: self.channel_buffer,
             buffer_age: Duration::from_secs(self.channel_buffer_secs),
             buffer_unwatched: self.buffer_idle_channels,
+            external_sequence: self.cluster_redis_url.is_some(),
             max_channels: self.max_channels,
         }
     }

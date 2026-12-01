@@ -5,6 +5,8 @@
 
 mod accept;
 mod auth;
+#[cfg(feature = "redis")]
+mod cluster;
 pub mod config;
 mod http;
 mod native;
@@ -78,6 +80,25 @@ impl Server {
             #[cfg(feature = "redis")]
             Some(url) => {
                 tokio::spawn(redis_ingest::run(state.clone(), url.clone()));
+            }
+            #[cfg(not(feature = "redis"))]
+            Some(_) => anyhow::bail!("this build has no Redis support (feature `redis` is off)"),
+            None => {}
+        }
+
+        match &config.cluster_redis_url {
+            #[cfg(feature = "redis")]
+            Some(url) => {
+                let cluster = std::sync::Arc::new(cluster::Cluster::connect(config, url).await?);
+                let _ = state.cluster.set(cluster.clone());
+                let (ready, loaded) = tokio::sync::oneshot::channel();
+                tokio::spawn(cluster::follow(state.clone(), cluster, ready));
+                // Connections are taken only once every channel's last value
+                // is here, so that no client is told a channel is empty.
+                tracing::info!("loading the cluster's channels");
+                if loaded.await.is_err() {
+                    return Ok(());
+                }
             }
             #[cfg(not(feature = "redis"))]
             Some(_) => anyhow::bail!("this build has no Redis support (feature `redis` is off)"),

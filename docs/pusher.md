@@ -139,6 +139,13 @@ need beyond this list; they are planned.
 - **An unknown application key** gets `pusher:error` with code 4001 and a
   close with the same code, which tells `pusher-js` not to reconnect.
 
+## In a cluster
+
+Pusher channels are shared between servers like Tickcast's own: an event
+triggered through any server's API reaches the clients of all of them, and
+`socket_id` keeps it from the one connection it names, on whichever server
+that connection is.
+
 ## Pusher and Tickcast channels are separate
 
 A Pusher channel and a Tickcast channel with the same name are two channels.

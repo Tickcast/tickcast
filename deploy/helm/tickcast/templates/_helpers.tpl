@@ -36,7 +36,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{/* Whether the chart creates that Secret itself. */}}
 {{- define "tickcast.createSecret" -}}
-{{- if and (not .Values.auth.existingSecret) (or .Values.auth.jwtSecret .Values.auth.apiKey .Values.redis.url .Values.pusher.appSecret) }}true{{ end }}
+{{- if and (not .Values.auth.existingSecret) (or .Values.auth.jwtSecret .Values.auth.apiKey .Values.redis.url .Values.cluster.redisUrl .Values.pusher.appSecret) }}true{{ end }}
 {{- end }}
 
 {{/*
@@ -49,8 +49,14 @@ open by accident, with a message saying what to change.
 {{- fail "set auth.jwtSecret and auth.apiKey, or auth.existingSecret; auth.dev=true runs without them, for development only" }}
 {{- end }}
 {{- end }}
-{{- if and (gt (int .Values.replicaCount) 1) (not .Values.redis.enabled) }}
-{{- fail "replicaCount above 1 needs redis.enabled: every replica keeps its own channels, so messages must be published through Redis to reach them all" }}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.redis.enabled) (not .Values.cluster.enabled) }}
+{{- fail "replicaCount above 1 needs cluster.enabled, so that the replicas share their channels (or redis.enabled, with every message published through Redis)" }}
+{{- end }}
+{{- if and .Values.cluster.enabled .Values.redis.enabled }}
+{{- fail "cluster.enabled and redis.enabled cannot be combined: in a cluster, publish through the HTTP API of any replica" }}
+{{- end }}
+{{- if and .Values.cluster.enabled (not .Values.cluster.redisUrl) (not .Values.auth.existingSecret) }}
+{{- fail "cluster.enabled needs cluster.redisUrl, or cluster-redis-url in auth.existingSecret" }}
 {{- end }}
 {{- if and .Values.redis.enabled (not .Values.redis.url) (not .Values.auth.existingSecret) }}
 {{- fail "redis.enabled needs redis.url, or redis-url in auth.existingSecret" }}

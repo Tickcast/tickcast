@@ -53,6 +53,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Clustering. Servers given the same `--cluster-redis-url` share their
+  channels through Redis: a message published to any of them is numbered
+  once, in Redis, and delivered by all of them with the same sequence number
+  and epoch, so a client that moves to another server recovers what it
+  missed. Each channel's last value is kept in Redis and loaded by a server
+  before it takes connections. A server keeps working through a Redis
+  restart, refusing publishes (HTTP 503) only while Redis is away. The Helm
+  chart's `cluster.enabled` runs several replicas this way.
+- In a cluster, `sub_ok` carries epoch 0 for a channel the server has not
+  seen a message on yet, and a client whose channel's numbering starts over
+  is closed with code 1012 so that it subscribes again. The JavaScript client
+  handles both.
+
 - A container image for amd64 and arm64, published by every release to
   `ghcr.io/tickcast/tickcast`. It is distroless, runs as a non-root user and
   needs no writable filesystem.

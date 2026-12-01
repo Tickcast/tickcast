@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures_util::SinkExt;
-use tickcast_core::{ConnId, HubError, Lagged, Resume, Subscription};
+use tickcast_core::{ConnId, DrainError, HubError, Resume, Subscription};
 use tokio::sync::Notify;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
@@ -44,6 +44,9 @@ const FRAMES_PER_TURN: usize = 64;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 const CLOSE_GOING_AWAY: u16 = 1001;
+/// "Reconnect": what a client is asked to do when a channel's numbers start
+/// over under it.
+const CLOSE_SERVICE_RESTART: u16 = 1012;
 const CLOSE_POLICY_VIOLATION: u16 = 1008;
 
 /// The protocol a connection speaks, with what that protocol keeps for it.
@@ -114,6 +117,9 @@ enum End {
     Shutdown,
     /// The connection was refused; the client has been told why.
     Refused(Refused),
+    /// A channel's sequence numbers started over under one of the
+    /// connection's subscriptions; it has to subscribe again.
+    Renumbered,
 }
 
 /// Serves one connection until it ends.
@@ -138,6 +144,10 @@ fn serve(
             End::TokenExpired => Some((CLOSE_POLICY_VIOLATION, "token expired")),
             End::Shutdown => Some((CLOSE_GOING_AWAY, "server shutting down")),
             End::Refused(because) => Some(because.close()),
+            End::Renumbered => Some(match session.dialect {
+                Dialect::Native(_) => (CLOSE_SERVICE_RESTART, "channel renumbered"),
+                Dialect::Pusher(_) => (pusher::CLOSE_RECONNECT, "channel renumbered"),
+            }),
             // Nothing more can be written to a peer that is gone or not reading.
             End::PeerGone | End::TimedOut | End::Stalled => None,
         };
@@ -223,7 +233,8 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
             }
             () = wake.notified() => match session.collect() {
                 Ok(batch) => batch,
-                Err(Lagged) => return End::SlowConsumer,
+                Err(DrainError::Lagged) => return End::SlowConsumer,
+                Err(DrainError::Renumbered) => return End::Renumbered,
             },
             _ = ping.tick() => {
                 if !alive {
@@ -458,7 +469,7 @@ impl Session {
     /// written in one flush without one busy channel holding up the others.
     /// `Lagged` means the slow-consumer policy is to disconnect and this
     /// connection has lost frames.
-    fn collect(&mut self) -> Result<Vec<Message>, Lagged> {
+    fn collect(&mut self) -> Result<Vec<Message>, DrainError> {
         let mut batch = Vec::new();
         let mut more = false;
         let me = self.excluded_as();
