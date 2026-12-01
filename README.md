@@ -263,7 +263,7 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--pusher-client-events` | `TICKCAST_PUSHER_CLIENT_EVENTS` | off | Let Pusher clients send `client-` events to each other on private and presence channels |
 | `--pusher-client-event-rate` | `TICKCAST_PUSHER_CLIENT_EVENT_RATE` | `10` | Client events one connection may send per second; `0` is no limit |
 | `--pusher-webhook-url` | `TICKCAST_PUSHER_WEBHOOK_URL` | none | Where to send Pusher webhooks, signed as Pusher signs them |
-| `--pusher-webhook-events` | `TICKCAST_PUSHER_WEBHOOK_EVENTS` | all | Webhook events to send, comma-separated; in a cluster, all but `channel_occupied` and `channel_vacated` |
+| `--pusher-webhook-events` | `TICKCAST_PUSHER_WEBHOOK_EVENTS` | all | Webhook events to send, comma-separated |
 | `--pusher-webhook-batch` | `TICKCAST_PUSHER_WEBHOOK_BATCH` | off | Send up to 100 webhook events per request |
 | `--pusher-webhook-backlog` | `TICKCAST_PUSHER_WEBHOOK_BACKLOG` | `10000` | Webhook events that may wait to be sent; further ones are dropped |
 | `--pusher-webhook-delay-ms` | `TICKCAST_PUSHER_WEBHOOK_DELAY_MS` | `3000` | Wait before `channel_vacated` and `member_removed`; a return within it cancels both |
@@ -310,7 +310,7 @@ deploy/smoke.mjs   End-to-end check of a running server.
 - Delta compression for JSON payloads.
 - Clustering on sharded Redis Cluster, and Redis pub/sub publishing in a cluster.
 - Client SDKs for Swift and Kotlin.
-- Pusher encrypted channels, and channel occupancy webhooks in a cluster.
+- Pusher encrypted channels.
 - Benchmarks on dedicated hardware with the load generator on its own machine.
 
 ## Support

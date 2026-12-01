@@ -85,9 +85,7 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_PUSHER_WEBHOOK_URL", hide_env_values = true)]
     pub pusher_webhook_url: Option<String>,
 
-    /// Webhook events to send, comma-separated. By default every kind this
-    /// server can send: all of them, or in a cluster all but
-    /// channel_occupied and channel_vacated.
+    /// Webhook events to send, comma-separated. By default all of them.
     #[arg(
         long,
         env = "TICKCAST_PUSHER_WEBHOOK_EVENTS",
@@ -263,26 +261,16 @@ impl WebhookEvent {
         Self::ClientEvent,
         Self::CacheMiss,
     ];
-
-    /// Whether the kind needs every server's subscribers counted together,
-    /// which a cluster does not do yet.
-    fn is_occupancy(self) -> bool {
-        matches!(self, Self::ChannelOccupied | Self::ChannelVacated)
-    }
 }
 
 impl Config {
-    /// The webhook events to send: those asked for, or every kind this
-    /// server can send.
+    /// The webhook events to send: those asked for, or all of them.
     pub(crate) fn webhook_events(&self) -> Vec<WebhookEvent> {
-        if !self.pusher_webhook_events.is_empty() {
-            return self.pusher_webhook_events.clone();
+        if self.pusher_webhook_events.is_empty() {
+            WebhookEvent::ALL.to_vec()
+        } else {
+            self.pusher_webhook_events.clone()
         }
-        let clustered = self.cluster_redis_url.is_some();
-        WebhookEvent::ALL
-            .into_iter()
-            .filter(|kind| !(clustered && kind.is_occupancy()))
-            .collect()
     }
 
     /// Rejects configurations that would run without authentication by accident.
@@ -377,16 +365,6 @@ impl Config {
         anyhow::ensure!(
             self.pusher_webhook_backlog > 0,
             "--pusher-webhook-backlog must be at least 1"
-        );
-        // Each server knows only its own subscribers; a channel empty on one
-        // server may be full on another.
-        anyhow::ensure!(
-            self.cluster_redis_url.is_none()
-                || !self
-                    .pusher_webhook_events
-                    .iter()
-                    .any(|kind| kind.is_occupancy()),
-            "channel_occupied and channel_vacated webhooks are not available in a cluster yet"
         );
         Ok(())
     }

@@ -75,9 +75,5 @@ open by accident, with a message saying what to change.
 {{- if and .Values.pusher.webhook.enabled (not .Values.pusher.webhook.url) (not .Values.auth.existingSecret) }}
 {{- fail "pusher.webhook.enabled needs pusher.webhook.url, or pusher-webhook-url in auth.existingSecret" }}
 {{- end }}
-{{- /* Each replica counts only its own subscribers. */}}
-{{- if and .Values.cluster.enabled .Values.pusher.webhook.enabled (or (has "channel_occupied" .Values.pusher.webhook.events) (has "channel_vacated" .Values.pusher.webhook.events)) }}
-{{- fail "pusher.webhook.events: channel_occupied and channel_vacated are not available with cluster.enabled yet" }}
-{{- end }}
 {{- end }}
 {{- end }}

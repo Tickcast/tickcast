@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::FutureExt;
@@ -325,8 +326,66 @@ impl Webhooks {
         true
     }
 
+    /// Reports the channel `key` occupied: here, or on a cluster's first
+    /// server with subscribers. Called under the channel's entry lock, so
+    /// that the cluster hears of this server's changes in their order.
+    fn occupied(&self, state: &AppState, key: &str, channel: &str) {
+        #[cfg(feature = "redis")]
+        if let Some(cluster) = state.cluster.get() {
+            cluster.presence.occupy(key, channel);
+            return;
+        }
+        let _ = (state, key);
+        self.send(Hook::ChannelOccupied {
+            channel: channel.into(),
+        });
+    }
+
+    /// Reports the channel `key` vacated: the event to send, or nothing in
+    /// a cluster, where the last server with subscribers sends it. Called
+    /// under the channel's entry lock, like [`Webhooks::occupied`].
+    fn vacated(&self, state: &AppState, key: &str, channel: &str) -> Option<Hook> {
+        #[cfg(feature = "redis")]
+        if let Some(cluster) = state.cluster.get() {
+            cluster.presence.vacate(key, channel);
+            return None;
+        }
+        let _ = (state, key);
+        Some(Hook::ChannelVacated {
+            channel: channel.into(),
+        })
+    }
+
+    /// Sends `channel_occupied` or `channel_vacated` for a change the
+    /// cluster found.
+    #[cfg(feature = "redis")]
+    pub(crate) fn report_occupancy(&self, channel: &str, occupied: bool) {
+        let channel = channel.into();
+        self.send(if occupied {
+            Hook::ChannelOccupied { channel }
+        } else {
+            Hook::ChannelVacated { channel }
+        });
+    }
+
+    /// The hub channels this server has subscribers on, or had within the
+    /// delay.
+    #[cfg(feature = "redis")]
+    pub(crate) fn occupied_keys(&self) -> Vec<Box<str>> {
+        self.occupancy
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect()
+    }
+
+    /// Whether channel occupancy is reported.
+    #[cfg(feature = "redis")]
+    pub(crate) fn tracks_occupancy(&self) -> bool {
+        self.tracks(&[Kind::ChannelOccupied, Kind::ChannelVacated])
+    }
+
     /// A connection subscribed to the channel `channel`, hub name `key`.
-    pub(crate) fn subscribed(&self, key: &str, channel: &str) {
+    pub(crate) fn subscribed(&self, state: &AppState, key: &str, channel: &str) {
         if !self.tracks(&[Kind::ChannelOccupied, Kind::ChannelVacated]) {
             return;
         }
@@ -338,14 +397,12 @@ impl Webhooks {
         occupancy.subscribers += 1;
         // Back within the delay: the channel was never reported empty.
         if occupancy.subscribers == 1 && occupancy.vacate_at.take().is_none() {
-            self.send(Hook::ChannelOccupied {
-                channel: channel.into(),
-            });
+            self.occupied(state, key, channel);
         }
     }
 
     /// A connection's subscription to the channel `key` ended.
-    pub(crate) fn unsubscribed(&self, key: &str, channel: &str) {
+    pub(crate) fn unsubscribed(&self, state: &AppState, key: &str, channel: &str) {
         if !self.tracks(&[Kind::ChannelOccupied, Kind::ChannelVacated]) {
             return;
         }
@@ -371,14 +428,15 @@ impl Webhooks {
         }
         // Too many checks wait: reported now, without the delay.
         drop(occupancy);
-        if self
-            .occupancy
-            .remove_if(key, |_, occupancy| occupancy.subscribers == 0)
-            .is_some()
-        {
-            self.send(Hook::ChannelVacated {
-                channel: channel.into(),
-            });
+        let mut vacated = None;
+        if let Entry::Occupied(entry) = self.occupancy.entry(key.into()) {
+            if entry.get().subscribers == 0 {
+                vacated = self.vacated(state, key, channel);
+                entry.remove();
+            }
+        }
+        if let Some(event) = vacated {
+            self.send(event);
         }
     }
 
@@ -645,14 +703,17 @@ fn look_again<'a>(state: &'a AppState, hooks: &'a Webhooks, check: Check) -> Pen
             Check::Vacated { key, channel } => {
                 let finishing = hooks.finishing.load(Ordering::Relaxed);
                 let now = Instant::now() + COALESCE;
-                // Decided and removed under the entry's lock, so that a
-                // subscription cannot slip in between.
-                let vacated = hooks.occupancy.remove_if(&key, |_, occupancy| {
-                    occupancy.subscribers == 0
+                // Decided, reported and removed under the entry's lock, so
+                // that a subscription cannot slip in between.
+                if let Entry::Occupied(entry) = hooks.occupancy.entry(key.clone()) {
+                    let occupancy = entry.get();
+                    if occupancy.subscribers == 0
                         && occupancy.vacate_at.is_some_and(|at| at <= now || finishing)
-                });
-                if vacated.is_some() {
-                    return Found::Send(Hook::ChannelVacated { channel });
+                    {
+                        let vacated = hooks.vacated(state, &key, &channel);
+                        entry.remove();
+                        return vacated.map_or(Found::Nothing, Found::Send);
+                    }
                 }
                 let Some(mut occupancy) = hooks.occupancy.get_mut(&key) else {
                     return Found::Nothing;
@@ -785,9 +846,37 @@ mod tests {
     use super::*;
 
     fn hooks(extra: &[&str]) -> Webhooks {
-        let mut argv = vec!["tickcast", "--pusher-webhook-url", "http://receiver/"];
+        Webhooks::from_config(&config(extra)).expect("a URL is set")
+    }
+
+    fn config(extra: &[&str]) -> Config {
+        let mut argv = vec![
+            "tickcast",
+            "--pusher-app-id",
+            "app",
+            "--pusher-app-key",
+            "key",
+            "--pusher-app-secret",
+            "secret",
+            "--pusher-webhook-url",
+            "http://receiver/",
+        ];
         argv.extend_from_slice(extra);
-        Webhooks::from_config(&Config::parse_from(argv)).expect("a URL is set")
+        Config::parse_from(argv)
+    }
+
+    /// A server's state, whose webhooks are tested.
+    fn state(extra: &[&str]) -> AppState {
+        let (_, shutdown) = tokio::sync::watch::channel(false);
+        AppState::new(config(extra), shutdown)
+    }
+
+    fn hooks_of(state: &AppState) -> &Webhooks {
+        state
+            .pusher
+            .as_ref()
+            .and_then(|app| app.webhooks.as_ref())
+            .expect("webhooks are set")
     }
 
     #[test]
@@ -875,21 +964,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_channel_emptied_over_and_over_has_one_check_waiting() {
-        let hooks = hooks(&[]);
+        let state = state(&[]);
+        let hooks = hooks_of(&state);
         for _ in 0..1000 {
-            hooks.subscribed("#app#news", "news");
-            hooks.unsubscribed("#app#news", "news");
+            hooks.subscribed(&state, "#app#news", "news");
+            hooks.unsubscribed(&state, "#app#news", "news");
         }
         assert_eq!(hooks.checks.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
     async fn past_the_cap_on_checks_a_channel_is_reported_vacated_at_once() {
-        let hooks = hooks(&["--pusher-webhook-backlog", "2"]);
+        let state = state(&["--pusher-webhook-backlog", "2"]);
+        let hooks = hooks_of(&state);
         for n in 0..3 {
             let (key, channel) = (format!("#app#c{n}"), format!("c{n}"));
-            hooks.subscribed(&key, &channel);
-            hooks.unsubscribed(&key, &channel);
+            hooks.subscribed(&state, &key, &channel);
+            hooks.unsubscribed(&state, &key, &channel);
         }
         assert_eq!(hooks.checks.load(Ordering::Relaxed), 2);
         assert_eq!(hooks.occupancy.len(), 2, "the third is reported, not kept");

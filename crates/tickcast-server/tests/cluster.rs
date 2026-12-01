@@ -1270,6 +1270,8 @@ async fn member_webhooks_are_sent_once_for_the_whole_cluster() {
     let settings = [
         "--pusher-webhook-url",
         hooks.url.as_str(),
+        "--pusher-webhook-events",
+        "member_added,member_removed",
         "--pusher-webhook-delay-ms",
         "300",
     ];
@@ -1318,4 +1320,303 @@ async fn member_webhooks_are_sent_once_for_the_whole_cluster() {
         removed("2"),
         "user 3 was not reported removed"
     );
+}
+
+/// Subscribes a Pusher client to the public channel `channel`.
+async fn pusher_subscribe(client: &mut Client, channel: &str) {
+    send_json(
+        client,
+        json!({"event": "pusher:subscribe", "data": {"channel": channel}}),
+    )
+    .await;
+    assert_eq!(
+        next_json(client).await["event"],
+        "pusher_internal:subscription_succeeded"
+    );
+}
+
+async fn pusher_unsubscribe(client: &mut Client, channel: &str) {
+    send_json(
+        client,
+        json!({"event": "pusher:unsubscribe", "data": {"channel": channel}}),
+    )
+    .await;
+}
+
+fn occupied(channel: &str) -> Value {
+    json!({"name": "channel_occupied", "channel": channel})
+}
+
+fn vacated(channel: &str) -> Value {
+    json!({"name": "channel_vacated", "channel": channel})
+}
+
+#[tokio::test]
+async fn occupancy_webhooks_are_sent_once_for_the_whole_cluster() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let mut hooks = webhook_receiver().await;
+    let settings = [
+        "--pusher-webhook-url",
+        hooks.url.as_str(),
+        "--pusher-webhook-events",
+        "channel_occupied,channel_vacated",
+        "--pusher-webhook-delay-ms",
+        "300",
+    ];
+    let a = start_pusher(&prefix, &settings).await;
+    let b = start_pusher(&prefix, &settings).await;
+
+    // Occupied by the first server's subscriber, vacated by the last one.
+    let (mut alice, _) = pusher_client(a.addr).await;
+    let (mut bob, _) = pusher_client(b.addr).await;
+    pusher_subscribe(&mut alice, "news").await;
+    assert_eq!(hooks.next_event().await, occupied("news"));
+    pusher_subscribe(&mut bob, "news").await;
+    pusher_unsubscribe(&mut alice, "news").await;
+    pusher_unsubscribe(&mut bob, "news").await;
+    assert_eq!(hooks.next_event().await, vacated("news"));
+
+    // A presence channel is occupied and vacated like any other.
+    let (mut dana, dana_socket) = pusher_client(b.addr).await;
+    join_presence(&mut dana, &dana_socket, "presence-room", "4").await;
+    assert_eq!(hooks.next_event().await, occupied("presence-room"));
+    pusher_unsubscribe(&mut dana, "presence-room").await;
+    assert_eq!(hooks.next_event().await, vacated("presence-room"));
+
+    // A client that moves to the other server within the delay: the channel
+    // was never empty.
+    pusher_subscribe(&mut alice, "scores").await;
+    assert_eq!(hooks.next_event().await, occupied("scores"));
+    alice.close(None).await.expect("closes");
+    pusher_subscribe(&mut bob, "scores").await;
+    pusher_unsubscribe(&mut bob, "scores").await;
+    assert_eq!(hooks.next_event().await, vacated("scores"));
+    // Both servers' checks are done by now: anything they sent wrongly for
+    // the move would come before this.
+    let (mut carol, _) = pusher_client(a.addr).await;
+    pusher_subscribe(&mut carol, "marker").await;
+    assert_eq!(
+        hooks.next_event().await,
+        occupied("marker"),
+        "one vacated for the move, not two"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_servers_channels_are_reported_vacated() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    // A server that stopped without a word had the only subscriber of news.
+    let occupancy = format!("{prefix}o:#app-id#news");
+    let mut redis = redis_connection().await;
+    let () = redis::pipe()
+        .cmd("HSET")
+        .arg(&occupancy)
+        .arg(999)
+        .arg(1)
+        .ignore()
+        .cmd("SADD")
+        .arg(format!("{prefix}so:999"))
+        .arg(&occupancy)
+        .ignore()
+        .cmd("ZADD")
+        .arg(format!("{prefix}servers"))
+        .arg(0)
+        .arg(999)
+        .ignore()
+        .query_async(&mut redis)
+        .await
+        .expect("seed");
+
+    let mut hooks = webhook_receiver().await;
+    let _a = start_pusher(
+        &prefix,
+        &[
+            "--pusher-webhook-url",
+            &hooks.url,
+            "--pusher-webhook-events",
+            "channel_occupied,channel_vacated",
+        ],
+    )
+    .await;
+    assert_eq!(hooks.next_event().await, vacated("news"));
+}
+
+#[tokio::test]
+async fn a_server_puts_back_its_channels_when_redis_loses_them() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let mut hooks = webhook_receiver().await;
+    let a = start_pusher(
+        &prefix,
+        &[
+            "--pusher-webhook-url",
+            &hooks.url,
+            "--pusher-webhook-events",
+            "channel_occupied,channel_vacated",
+        ],
+    )
+    .await;
+    let (mut alice, _) = pusher_client(a.addr).await;
+    pusher_subscribe(&mut alice, "news").await;
+    assert_eq!(hooks.next_event().await, occupied("news"));
+
+    // Redis forgets the channel and the server: on its next heartbeat the
+    // server finds itself missing and puts its channels back.
+    let mut redis = redis_connection().await;
+    let () = redis::pipe()
+        .cmd("DEL")
+        .arg(format!("{prefix}o:#app-id#news"))
+        .arg(format!("{prefix}servers"))
+        .ignore()
+        .query_async(&mut redis)
+        .await
+        .expect("forget");
+    assert_eq!(
+        hooks.next_event().await,
+        occupied("news"),
+        "Redis has the channel again, and the backend hears it occupied"
+    );
+    let held: bool = redis::cmd("EXISTS")
+        .arg(format!("{prefix}o:#app-id#news"))
+        .query_async(&mut redis)
+        .await
+        .expect("EXISTS");
+    assert!(held);
+}
+
+/// A Pusher server of the cluster reporting channel occupancy to `hooks`.
+async fn start_reporting(prefix: &str, hooks: &Webhooks, extra: &[&str]) -> TestServer {
+    let mut args = vec![
+        "--pusher-webhook-url",
+        hooks.url.as_str(),
+        "--pusher-webhook-events",
+        "channel_occupied,channel_vacated",
+    ];
+    args.extend_from_slice(extra);
+    start_pusher(prefix, &args).await
+}
+
+#[tokio::test]
+async fn a_server_taken_for_dead_puts_its_channels_back_when_it_next_records_one() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let mut hooks = webhook_receiver().await;
+    // No heartbeat during the test but the first: only the next record can
+    // notice.
+    let a = start_reporting(&prefix, &hooks, &["--cluster-heartbeat-ms", "600000"]).await;
+    first_heartbeat(&prefix).await;
+    let (mut alice, _) = pusher_client(a.addr).await;
+    pusher_subscribe(&mut alice, "news").await;
+    assert_eq!(hooks.next_event().await, occupied("news"));
+
+    // Another server took it for dead and took its records off.
+    let mut redis = redis_connection().await;
+    let server: Vec<String> = redis::cmd("ZRANGE")
+        .arg(format!("{prefix}servers"))
+        .arg(0)
+        .arg(-1)
+        .query_async(&mut redis)
+        .await
+        .expect("ZRANGE");
+    let () = redis::pipe()
+        .cmd("DEL")
+        .arg(format!("{prefix}o:#app-id#news"))
+        .arg(format!("{prefix}so:{}", server[0]))
+        .arg(format!("{prefix}servers"))
+        .ignore()
+        .query_async(&mut redis)
+        .await
+        .expect("take off");
+
+    pusher_subscribe(&mut alice, "sports").await;
+    let mut events = vec![hooks.next_event().await, hooks.next_event().await];
+    events.sort_by_key(|event| event["channel"].as_str().map(str::to_owned));
+    assert_eq!(
+        events,
+        [occupied("news"), occupied("sports")],
+        "news is put back along with sports"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_stops_reports_the_channels_it_leaves_empty() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let mut hooks = webhook_receiver().await;
+    let a = start_reporting(&prefix, &hooks, &["--pusher-webhook-delay-ms", "600000"]).await;
+    let (mut alice, _) = pusher_client(a.addr).await;
+    pusher_subscribe(&mut alice, "news").await;
+    assert_eq!(hooks.next_event().await, occupied("news"));
+
+    // The client answers the server's close, as clients do.
+    tokio::spawn(async move { while let Some(Ok(_)) = alice.next().await {} });
+    drop(a);
+    assert_eq!(hooks.next_event().await, vacated("news"));
+    let left: bool = redis::cmd("EXISTS")
+        .arg(format!("{prefix}o:#app-id#news"))
+        .query_async(&mut redis_connection().await)
+        .await
+        .expect("EXISTS");
+    assert!(!left, "nothing is left for another server to reap");
+}
+
+#[tokio::test]
+async fn occupancy_changes_past_the_backlog_are_made_by_the_resync() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let mut hooks = webhook_receiver().await;
+    let a = start_reporting(
+        &prefix,
+        &hooks,
+        &[
+            "--cluster-client-event-backlog",
+            "0",
+            "--pusher-webhook-delay-ms",
+            "100",
+        ],
+    )
+    .await;
+    let (mut alice, _) = pusher_client(a.addr).await;
+    pusher_subscribe(&mut alice, "news").await;
+    // Recorded by a resync: the first heartbeat's, or the next one's.
+    assert_eq!(hooks.next_event().await, occupied("news"));
+    pusher_unsubscribe(&mut alice, "news").await;
+    assert_eq!(
+        hooks.next_event().await,
+        vacated("news"),
+        "the dropped change makes the next heartbeat resync"
+    );
+}
+
+/// Waits until a server of the cluster under `prefix` has recorded its
+/// first heartbeat, which also starts its first resync.
+async fn first_heartbeat(prefix: &str) {
+    let mut redis = redis_connection().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let servers: u64 = redis::cmd("ZCARD")
+            .arg(format!("{prefix}servers"))
+            .query_async(&mut redis)
+            .await
+            .expect("ZCARD");
+        if servers > 0 {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no heartbeat");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

@@ -119,7 +119,7 @@ application's id, key and secret.
 | Encrypted channels (`private-encrypted-`) | No |
 | User sign-in (`pusher:signin`), watchlists | No |
 | The API's other read endpoints (`GET /apps/{id}/channels` and `/channels/{channel}`) | No |
-| Webhooks | Yes; `channel_occupied` and `channel_vacated` not yet in a cluster. See below |
+| Webhooks | Yes, also in a cluster; see below |
 | More than one application per server | No |
 
 ## Presence channels
@@ -212,9 +212,12 @@ PHP), so the endpoint that receives Pusher's webhooks today receives these.
   `member_added,member_removed`. Without it the server sends every kind.
 - **Delivery.** A request the endpoint answers with anything but 2xx, or
   not within 10 seconds, is sent again with growing pauses for 5 minutes,
-  then given up on. Up to 8 requests are in flight at a time. Like
-  Pusher's, webhooks may arrive out of order: use `time_ms` if order
-  matters.
+  then given up on. Up to 8 requests are in flight at a time. Webhooks may
+  arrive out of order, as Pusher's may; `time_ms` is when the request was
+  made, not when the change happened, so allow for that when you order by
+  it. Each event is sent at most once: in a cluster, a change whose answer
+  from Redis is lost is put right in Redis by the next resync, but not
+  reported.
 - **Limits.** Events waiting beyond `--pusher-webhook-backlog`, or beyond
   32 MB, are dropped. `channel_occupied`, `channel_vacated` and
   `cache_miss`, which any client can cause by subscribing, may fill only
@@ -237,9 +240,17 @@ connections off sends the `member_removed` events for them. A user who moves
 to another server within the delay is not reported removed, but that
 server sends a second `member_added` for it. Client events are reported by
 the server of the client that sent them, and cache misses by each server
-for its own clients. `channel_occupied` and `channel_vacated` are not
-available in a cluster yet: each server knows only its own subscribers, and
-the server refuses to start if they are asked for.
+for its own clients.
+
+A channel is occupied while any server has a subscriber on it. Each server
+records in Redis whether it has subscribers on a channel, and the server
+whose record makes the channel occupied, or leaves it empty, sends the
+event, so each is sent once. A server keeps its record for the delay after
+its last subscriber leaves, so a client moving to another server within it
+sends nothing. A stopped server's records are taken off by the server that
+takes its connections off, which sends `channel_vacated` for the channels
+left empty; a server that finds Redis lost its records puts them back, and
+sends `channel_occupied` for the channels that makes occupied again.
 
 ## How it differs from Pusher
 

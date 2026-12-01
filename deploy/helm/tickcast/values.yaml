@@ -68,8 +68,7 @@ pusher:
     # Kept in the Secret, as it may carry a token. Or `pusher-webhook-url`
     # in `auth.existingSecret`.
     url: ""
-    # Empty: every kind the server can send. In a cluster, channel_occupied
-    # and channel_vacated are not available.
+    # Empty: all of them.
     events: []
     #  - member_added
     #  - member_removed
