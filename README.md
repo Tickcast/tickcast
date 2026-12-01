@@ -21,7 +21,8 @@
   <a href="https://tickcast.github.io/tickcast/">Docs</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="clients/js">JavaScript client</a> ·
-  <a href="#roadmap">Roadmap</a>
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#support">Support</a>
 </p>
 
 ---
@@ -304,7 +305,17 @@ deploy/smoke.mjs   End-to-end check of a running server.
 - Delta compression for JSON payloads.
 - Clustering on sharded Redis Cluster, and Redis pub/sub publishing in a cluster.
 - Client SDKs for Swift and Kotlin.
+- Pusher webhooks and encrypted channels.
 - Benchmarks on dedicated hardware with the load generator on its own machine.
+
+## Support
+
+Running Tickcast for a live product, moving off Pusher, or weighing it
+against a hosted service? Email
+[ivankupach@gmail.com](mailto:ivankupach@gmail.com?subject=Tickcast) with
+what you run and how many connections you expect. We help with migrations,
+production setups and support. Bugs and feature requests go to
+[GitHub issues](https://github.com/Tickcast/tickcast/issues).
 
 ## Contributing
 
