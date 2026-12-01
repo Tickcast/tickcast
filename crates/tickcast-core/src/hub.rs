@@ -257,6 +257,25 @@ impl<F> Subscription<F> {
     pub fn require_every_frame(&self) {
         self.channel.every_frame.store(true, Ordering::Relaxed);
     }
+
+    /// Whether [`Subscription::require_every_frame`] was set on the channel.
+    pub fn requires_every_frame(&self) -> bool {
+        self.channel.every_frame.load(Ordering::Relaxed)
+    }
+
+    /// Moves the subscription past message `seq` of `epoch`: it will not be
+    /// handed that message or any before it, even ones this hub has not
+    /// received yet. For a subscriber that was given the channel's state as
+    /// of `seq` by other means. A position in another epoch replaces the
+    /// subscription's, and a lower one in the same epoch changes nothing.
+    pub fn skip_to(&mut self, epoch: u64, seq: u64) {
+        if self.epoch == epoch {
+            self.cursor = self.cursor.max(seq);
+        } else {
+            self.epoch = epoch;
+            self.cursor = seq;
+        }
+    }
 }
 
 impl<F> Drop for Subscription<F> {
@@ -681,6 +700,11 @@ impl<F: Clone> Hub<F> {
         let (mut dropped, mut conflated, mut taken) = (0u64, 0u64, 0u64);
         let more = {
             let log = read(&channel.log);
+            if log.epoch == 0 {
+                // Never numbered here, so it holds nothing yet, whatever
+                // position the subscription was given (`skip_to`).
+                return Ok(false);
+            }
             if log.epoch != subscription.epoch {
                 if subscription.epoch != 0 {
                     return Err(DrainError::Renumbered);
@@ -695,6 +719,10 @@ impl<F: Clone> Hub<F> {
             // `head + 1` when the channel keeps nothing at the moment.
             let oldest = log.oldest();
             let mut next = subscription.cursor + 1;
+            if next > log.head {
+                // Placed ahead of what this hub has (`skip_to`): nothing yet.
+                return Ok(false);
+            }
             if next < oldest {
                 // The channel no longer keeps what comes next for this reader.
                 let gone = oldest - next;
@@ -1151,6 +1179,40 @@ mod tests {
         hub.publish("odds", |seq| seq);
         hub.publish("odds", |seq| seq);
         assert_eq!(read_all(&hub, &mut odds, 64), Ok(vec![2]));
+    }
+
+    #[test]
+    fn a_subscription_skipped_ahead_gets_only_what_comes_after_its_position() {
+        let hub = hub(HubConfig {
+            external_sequence: true,
+            ..HubConfig::default()
+        });
+        // Placed at 3 of epoch 9 before this hub has seen the channel at all.
+        let (mut ahead, _) = join(&hub, "room");
+        ahead.skip_to(9, 3);
+        assert_eq!(read_all(&hub, &mut ahead, 64), Ok(vec![]));
+
+        let deliver =
+            |seq: u64| hub.publish_sequenced("room", 9, seq, false, Duration::ZERO, |seq| seq);
+        deliver(2);
+        assert_eq!(
+            read_all(&hub, &mut ahead, 64),
+            Ok(vec![]),
+            "at or before its position"
+        );
+        deliver(3);
+        assert_eq!(read_all(&hub, &mut ahead, 64), Ok(vec![]));
+        deliver(4);
+        assert_eq!(read_all(&hub, &mut ahead, 64), Ok(vec![4]));
+
+        // Behind what the hub holds: the frames up to the position are skipped.
+        let (mut behind, _) = join(&hub, "room");
+        behind.skip_to(9, 4);
+        deliver(5);
+        assert_eq!(read_all(&hub, &mut behind, 64), Ok(vec![5]));
+        // A lower position in the same epoch does not go back.
+        behind.skip_to(9, 1);
+        assert_eq!(read_all(&hub, &mut behind, 64), Ok(vec![]));
     }
 
     #[test]

@@ -110,6 +110,15 @@ pub struct Config {
     )]
     pub cluster_heartbeat_ms: u64,
 
+    /// Pusher client events a server holds for the cluster's Redis at once;
+    /// more are dropped, and counted, until Redis catches up.
+    #[arg(
+        long,
+        env = "TICKCAST_CLUSTER_CLIENT_EVENT_BACKLOG",
+        default_value_t = 10_000
+    )]
+    pub cluster_client_event_backlog: usize,
+
     /// Redis channels with this prefix are forwarded; the prefix is stripped.
     #[arg(long, env = "TICKCAST_REDIS_PREFIX", default_value = "tickcast:")]
     pub redis_prefix: String,

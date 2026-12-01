@@ -683,80 +683,511 @@ async fn servers_of_another_pusher_application_ignore_its_events() {
     client_ping(&mut foreign).await;
 }
 
+/// Settings for a Pusher application. The cluster's heartbeat stays at its
+/// default: under the load of the whole test suite, a short one makes
+/// servers take the bus for dead, and reloading disconnects presence clients.
+const PUSHER: [&str; 6] = [
+    "--pusher-app-id",
+    "app-id",
+    "--pusher-app-key",
+    "app-key",
+    "--pusher-app-secret",
+    "app-secret",
+];
+
+/// A Pusher server of the cluster, with `extra` settings.
+async fn start_pusher(prefix: &str, extra: &[&str]) -> TestServer {
+    let mut args = PUSHER.to_vec();
+    args.extend_from_slice(extra);
+    start(prefix, &args).await
+}
+
+/// Hex HMAC-SHA256 under the application secret, as Pusher signs.
+fn pusher_sign(message: &str) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"app-secret").expect("any key length works");
+    mac.update(message.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A Pusher client of the server at `addr`, and its socket id.
+async fn pusher_client(addr: SocketAddr) -> (Client, String) {
+    let (mut client, _) = connect_async(format!("ws://{addr}/app/app-key?protocol=7"))
+        .await
+        .expect("websocket connects");
+    let greeting = next_json(&mut client).await;
+    assert_eq!(greeting["event"], "pusher:connection_established");
+    let data: Value = serde_json::from_str(greeting["data"].as_str().expect("data")).expect("json");
+    let socket_id = data["socket_id"].as_str().expect("socket id").to_owned();
+    (client, socket_id)
+}
+
+async fn send_json(client: &mut Client, frame: Value) {
+    client
+        .send(Message::text(frame.to_string()))
+        .await
+        .expect("frame is sent");
+}
+
+/// Joins `channel` as `user_id`, signed as the backend would, and returns
+/// the server's answer.
+async fn join_presence(
+    client: &mut Client,
+    socket_id: &str,
+    channel: &str,
+    user_id: &str,
+) -> Value {
+    let channel_data = json!({"user_id": user_id, "user_info": {"name": user_id}}).to_string();
+    let signature = pusher_sign(&format!("{socket_id}:{channel}:{channel_data}"));
+    let data = json!({
+        "channel": channel,
+        "auth": format!("app-key:{signature}"),
+        "channel_data": channel_data,
+    });
+    send_json(client, json!({"event": "pusher:subscribe", "data": data})).await;
+    next_json(client).await
+}
+
+/// The `data` of a Pusher frame, which is JSON inside a string.
+fn data_of(frame: &Value) -> Value {
+    serde_json::from_str(frame["data"].as_str().expect("data is a string")).expect("data is JSON")
+}
+
+/// The user ids of a presence channel, sorted, from the API of `addr`.
+async fn presence_users(addr: SocketAddr, channel: &str) -> Vec<String> {
+    let path = format!("/apps/app-id/channels/{channel}/users");
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after epoch")
+        .as_secs();
+    let query = format!("auth_key=app-key&auth_timestamp={timestamp}&auth_version=1.0");
+    let signature = pusher_sign(&format!("GET\n{path}\n{query}"));
+    let response = reqwest::get(format!(
+        "http://{addr}{path}?{query}&auth_signature={signature}"
+    ))
+    .await
+    .expect("request completes");
+    assert_eq!(response.status(), 200);
+    let body: Value = serde_json::from_str(&response.text().await.expect("body")).expect("json");
+    let mut ids: Vec<String> = body["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .map(|user| user["id"].as_str().expect("id").to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+async fn redis_connection() -> redis::aio::MultiplexedConnection {
+    let url = redis_url().expect("TICKCAST_TEST_REDIS is set");
+    redis::Client::open(url)
+        .expect("redis url")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis connects")
+}
+
 #[tokio::test]
-async fn a_cluster_refuses_presence_channels_and_client_events_it_cannot_share_yet() {
+async fn presence_members_are_the_same_on_every_server() {
     if redis_url().is_none() {
         return;
     }
     let prefix = fresh_prefix();
-    let server = start(
-        &prefix,
-        &[
-            "--pusher-app-id",
-            "app-id",
-            "--pusher-app-key",
-            "app-key",
-            "--pusher-app-secret",
-            "app-secret",
-            "--pusher-client-events",
-        ],
+    let (a, b) = (
+        start_pusher(&prefix, &[]).await,
+        start_pusher(&prefix, &[]).await,
+    );
+    let (mut alice, alice_socket) = pusher_client(a.addr).await;
+    let answer = join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+    assert_eq!(
+        data_of(&answer),
+        json!({"presence": {"ids": ["1"], "hash": {"1": {"name": "1"}}, "count": 1}})
+    );
+
+    // Bob, on the other server, sees Alice; Alice hears of Bob.
+    let (mut bob, bob_socket) = pusher_client(b.addr).await;
+    let list = data_of(&join_presence(&mut bob, &bob_socket, "presence-room", "2").await);
+    assert_eq!(list["presence"]["count"], 2);
+    assert_eq!(list["presence"]["hash"]["1"], json!({"name": "1"}));
+    let added = next_json(&mut alice).await;
+    assert_eq!(added["event"], "pusher_internal:member_added");
+    assert_eq!(
+        data_of(&added),
+        json!({"user_id": "2", "user_info": {"name": "2"}})
+    );
+    // Bob learns of himself from the list only.
+    client_ping(&mut bob).await;
+
+    // Bob on a second connection, on Alice's server, is still one member.
+    let (mut bob_again, bob_again_socket) = pusher_client(a.addr).await;
+    let list =
+        data_of(&join_presence(&mut bob_again, &bob_again_socket, "presence-room", "2").await);
+    assert_eq!(list["presence"]["count"], 2);
+    assert_eq!(presence_users(b.addr, "presence-room").await, ["1", "2"]);
+
+    // He leaves on one connection, then on the other: one departure.
+    drop(bob);
+    send_json(
+        &mut bob_again,
+        json!({"event": "pusher:unsubscribe", "data": {"channel": "presence-room"}}),
     )
     .await;
-    let (mut client, _) = connect_async(format!("ws://{}/app/app-key?protocol=7", server.addr))
-        .await
-        .expect("websocket connects");
+    let removed = next_json(&mut alice).await;
+    assert_eq!(removed["event"], "pusher_internal:member_removed");
+    assert_eq!(data_of(&removed), json!({"user_id": "2"}));
+    assert_eq!(presence_users(a.addr, "presence-room").await, ["1"]);
+}
+
+#[tokio::test]
+async fn client_events_reach_the_clients_of_other_servers() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let events = ["--pusher-client-events"];
+    let (a, b) = (
+        start_pusher(&prefix, &events).await,
+        start_pusher(&prefix, &events).await,
+    );
+    let (mut alice, alice_socket) = pusher_client(a.addr).await;
+    let (mut bob, bob_socket) = pusher_client(b.addr).await;
+    join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    join_presence(&mut bob, &bob_socket, "presence-room", "2").await;
     assert_eq!(
-        next_json(&mut client).await["event"],
-        "pusher:connection_established"
+        next_json(&mut alice).await["event"],
+        "pusher_internal:member_added"
     );
 
-    let subscribe = json!({
-        "event": "pusher:subscribe",
-        "data": {"channel": "presence-room", "auth": "app-key:x", "channel_data": "{\"user_id\":\"1\"}"},
-    });
-    client
-        .send(Message::text(subscribe.to_string()))
-        .await
-        .expect("subscribe is sent");
-    let answer = next_json(&mut client).await;
-    assert_eq!(answer["event"], "pusher:subscription_error");
-    assert_eq!(answer["data"]["type"], "UnsupportedChannel");
-
-    let event = json!({"event": "client-typing", "channel": "private-chat", "data": {}});
-    client
-        .send(Message::text(event.to_string()))
-        .await
-        .expect("client event is sent");
-    let answer = next_json(&mut client).await;
-    assert_eq!(answer["event"], "pusher:error");
+    send_json(
+        &mut alice,
+        json!({"event": "client-typing", "channel": "presence-room", "data": {"n": 1}}),
+    )
+    .await;
     assert_eq!(
-        answer["data"]["message"],
-        "client events are not supported in a cluster yet"
+        next_json(&mut bob).await,
+        json!({"event": "client-typing", "channel": "presence-room", "data": "{\"n\":1}", "user_id": "1"})
     );
 
-    // Nor does it answer for presence channels' users.
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let path = "/apps/app-id/channels/presence-room/users";
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock is after epoch")
-        .as_secs();
-    let query = format!("auth_key=app-key&auth_timestamp={timestamp}&auth_version=1.0");
-    let mut mac = Hmac::<Sha256>::new_from_slice(b"app-secret").expect("any key length works");
-    mac.update(format!("GET\n{path}\n{query}").as_bytes());
-    let signature: String = mac
-        .finalize()
-        .into_bytes()
+    // On a private channel, without a user.
+    for (client, socket_id) in [(&mut alice, &alice_socket), (&mut bob, &bob_socket)] {
+        let auth = format!(
+            "app-key:{}",
+            pusher_sign(&format!("{socket_id}:private-chat"))
+        );
+        send_json(
+            client,
+            json!({"event": "pusher:subscribe", "data": {"channel": "private-chat", "auth": auth}}),
+        )
+        .await;
+        assert_eq!(
+            next_json(client).await["event"],
+            "pusher_internal:subscription_succeeded"
+        );
+    }
+    send_json(
+        &mut bob,
+        json!({"event": "client-note", "channel": "private-chat", "data": "hi"}),
+    )
+    .await;
+    assert_eq!(
+        next_json(&mut alice).await,
+        json!({"event": "client-note", "channel": "private-chat", "data": "hi"})
+    );
+    // Neither got its own event back.
+    client_ping(&mut alice).await;
+    client_ping(&mut bob).await;
+}
+
+#[tokio::test]
+async fn the_members_of_a_server_gone_silent_are_taken_off() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    // A server that stopped without a word: its user 9 is on the channel,
+    // and its last heartbeat is long past.
+    let members = format!("{prefix}m:#app-id#presence-room");
+    let removed = json!({
+        "k": "p",
+        "r": false,
+        "c": "presence-room",
+        "d": "{\"user_id\":\"9\"}",
+        "e": "pusher_internal:member_removed",
+        "a": "app-id",
+    })
+    .to_string();
+    let mut redis = redis_connection().await;
+    let () = redis::pipe()
+        .cmd("HSET")
+        .arg(&members)
+        .arg("c:999:1")
+        .arg("9")
+        .arg("u:9")
+        .arg(1)
+        .arg("i:9")
+        .arg("")
+        .arg("r:9")
+        .arg(&removed)
+        .arg("w:9")
+        .arg(10)
+        .arg("n")
+        .arg(1)
+        .arg("b")
+        .arg(10)
+        .ignore()
+        .cmd("SADD")
+        .arg(format!("{prefix}sm:999"))
+        .arg(&members)
+        .ignore()
+        .cmd("ZADD")
+        .arg(format!("{prefix}servers"))
+        .arg(0)
+        .arg(999)
+        .ignore()
+        .query_async(&mut redis)
+        .await
+        .expect("seed");
+
+    let a = start_pusher(&prefix, &[]).await;
+    let (mut alice, alice_socket) = pusher_client(a.addr).await;
+    let list = data_of(&join_presence(&mut alice, &alice_socket, "presence-room", "1").await);
+    // Whichever comes first: the list still has user 9, or Alice hears 9 go.
+    if list["presence"]["count"] == 2 {
+        let gone = next_json(&mut alice).await;
+        assert_eq!(gone["event"], "pusher_internal:member_removed");
+        assert_eq!(data_of(&gone), json!({"user_id": "9"}));
+    }
+    assert_eq!(presence_users(a.addr, "presence-room").await, ["1"]);
+    let left: bool = redis::cmd("EXISTS")
+        .arg(format!("{prefix}sm:999"))
+        .query_async(&mut redis)
+        .await
+        .expect("EXISTS");
+    assert!(!left, "the silent server's record is gone");
+}
+
+#[tokio::test]
+async fn a_server_puts_back_presence_members_that_redis_lost() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let (a, b) = (
+        start_pusher(&prefix, &[]).await,
+        start_pusher(&prefix, &[]).await,
+    );
+    let (mut alice, alice_socket) = pusher_client(a.addr).await;
+    let (mut bob, bob_socket) = pusher_client(b.addr).await;
+    join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    join_presence(&mut bob, &bob_socket, "presence-room", "2").await;
+    assert_eq!(
+        next_json(&mut alice).await["event"],
+        "pusher_internal:member_added"
+    );
+
+    // Redis loses every presence record, the servers' heartbeats included.
+    let mut redis = redis_connection().await;
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{prefix}*"))
+        .query_async(&mut redis)
+        .await
+        .expect("KEYS");
+    for key in keys
         .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let response = reqwest::get(format!(
-        "http://{}{path}?{query}&auth_signature={signature}",
-        server.addr
-    ))
-    .await
-    .expect("request completes");
-    assert_eq!(response.status(), 501);
+        .filter(|key| !key.starts_with(&format!("{prefix}c:")))
+    {
+        let _: u64 = redis::cmd("DEL")
+            .arg(key)
+            .query_async(&mut redis)
+            .await
+            .expect("DEL");
+    }
+
+    // Each server notices it is missing and puts its connections back,
+    // announcing them to everyone: Alice is told of Bob again, and of
+    // herself, both of which her list already has.
+    loop {
+        let again = next_json(&mut alice).await;
+        assert_eq!(again["event"], "pusher_internal:member_added");
+        if data_of(&again)["user_id"] == "2" {
+            break;
+        }
+    }
+    let mut users = presence_users(a.addr, "presence-room").await;
+    while users.len() < 2 {
+        // Bob's server may put him back before or after Alice's.
+        next_json(&mut bob).await;
+        users = presence_users(a.addr, "presence-room").await;
+    }
+    assert_eq!(users, ["1", "2"]);
+}
+
+#[tokio::test]
+async fn a_full_presence_channel_is_full_on_every_server() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let one = ["--pusher-max-presence-members", "1"];
+    let (a, b) = (
+        start_pusher(&prefix, &one).await,
+        start_pusher(&prefix, &one).await,
+    );
+    let (mut alice, alice_socket) = pusher_client(a.addr).await;
+    let (mut bob, bob_socket) = pusher_client(b.addr).await;
+    let answer = join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+    let answer = join_presence(&mut bob, &bob_socket, "presence-room", "2").await;
+    assert_eq!(answer["event"], "pusher:subscription_error");
+    assert_eq!(answer["data"]["type"], "LimitError");
+    assert_eq!(presence_users(b.addr, "presence-room").await, ["1"]);
+}
+
+#[tokio::test]
+async fn a_presence_client_reconnects_when_numbering_starts_over() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let (a, b) = (
+        start_pusher(&prefix, &[]).await,
+        start_pusher(&prefix, &[]).await,
+    );
+    let (mut alice, alice_socket) = pusher_client(b.addr).await;
+    join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+
+    // Redis forgets the channel's numbering, and server a, which nobody
+    // watches it on, starts a new epoch with the next event.
+    let mut redis = redis_connection().await;
+    let _: u64 = redis::cmd("DEL")
+        .arg(format!("{prefix}c:#app-id#presence-room"))
+        .query_async(&mut redis)
+        .await
+        .expect("DEL");
+    let event = json!({"name": "news", "channel": "presence-room", "data": "1"});
+    assert_eq!(pusher_trigger(a.addr, &event).await, 200);
+
+    // Alice's member list may be out of step now: she is asked to reconnect.
+    let close = loop {
+        match tokio::time::timeout(Duration::from_secs(10), alice.next())
+            .await
+            .expect("an answer in time")
+        {
+            Some(Ok(Message::Close(frame))) => break frame,
+            Some(Ok(_)) => continue,
+            other => panic!("expected a close frame, got {other:?}"),
+        }
+    };
+    assert_eq!(close.map(|frame| u16::from(frame.code)), Some(4200));
+}
+
+#[tokio::test]
+async fn simultaneous_joins_on_two_servers_reach_every_client_exactly_once() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let (a, b) = (
+        start_pusher(&prefix, &[]).await,
+        start_pusher(&prefix, &[]).await,
+    );
+    let mut clients = Vec::new();
+    for n in 1..=6 {
+        let server = if n % 2 == 0 { a.addr } else { b.addr };
+        let (client, socket_id) = pusher_client(server).await;
+        clients.push((client, socket_id, n.to_string()));
+    }
+
+    // Everyone joins at once, on both servers.
+    let answers =
+        futures_util::future::join_all(clients.iter_mut().map(|(client, socket_id, user)| {
+            join_presence(client, socket_id, "presence-room", user)
+        }))
+        .await;
+
+    // Each client's list plus the arrivals it hears of afterwards make up
+    // everyone, with nobody announced twice or announced while listed.
+    for ((client, _, user), answer) in clients.iter_mut().zip(answers) {
+        assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+        let list = data_of(&answer);
+        let mut known: std::collections::HashSet<String> = list["presence"]["ids"]
+            .as_array()
+            .expect("ids")
+            .iter()
+            .map(|id| id.as_str().expect("id").to_owned())
+            .collect();
+        assert!(known.contains(user.as_str()), "{user} is in its own list");
+        while known.len() < 6 {
+            let frame = next_json(client).await;
+            assert_eq!(
+                frame["event"], "pusher_internal:member_added",
+                "{user}: {frame}"
+            );
+            let id = data_of(&frame)["user_id"].as_str().expect("id").to_owned();
+            assert!(known.insert(id.clone()), "{user} was told of {id} twice");
+        }
+        client_ping(client).await;
+    }
+}
+
+#[tokio::test]
+async fn a_presence_channels_numbering_does_not_expire_while_it_has_members() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let a = start_pusher(&prefix, &[]).await;
+    let mut redis = redis_connection().await;
+    let state = format!("{prefix}c:#app-id#presence-room");
+    let ttl = |redis: &mut redis::aio::MultiplexedConnection| {
+        let state = state.clone();
+        let mut redis = redis.clone();
+        async move {
+            let ttl: i64 = redis::cmd("TTL")
+                .arg(&state)
+                .query_async(&mut redis)
+                .await
+                .expect("TTL");
+            ttl
+        }
+    };
+
+    let (mut alice, alice_socket) = pusher_client(a.addr).await;
+    join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    // An event through the API renews a channel's expiry; with members it
+    // keeps none.
+    let event = json!({"name": "news", "channel": "presence-room", "data": "1"});
+    assert_eq!(pusher_trigger(a.addr, &event).await, 200);
+    assert_eq!(next_json(&mut alice).await["event"], "news");
+    assert_eq!(ttl(&mut redis).await, -1, "no expiry while it has members");
+
+    // Once the last member leaves, it expires as other channels do, and the
+    // server's record of the channel is gone with its connection.
+    drop(alice);
+    let mut expiry = ttl(&mut redis).await;
+    for _ in 0..100 {
+        if expiry > 0 {
+            break;
+        }
+        // Waiting on Redis, which tells nobody when the leave is done.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        expiry = ttl(&mut redis).await;
+    }
+    assert!(expiry > 0, "expires again: {expiry}");
+    let sets: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{prefix}sm:*"))
+        .query_async(&mut redis)
+        .await
+        .expect("KEYS");
+    assert!(
+        sets.is_empty(),
+        "the server's set of channels emptied: {sets:?}"
+    );
 }

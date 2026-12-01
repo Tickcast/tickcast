@@ -71,14 +71,29 @@ All notable changes to this project are documented here. The format follows
   further events get error 4301) and to `--max-payload-bytes`; not on cache
   channels.
   With it on, Pusher connections may send frames of up to 10 KB.
-- Presence channels and client events are refused in a cluster until
-  servers share them; `presence-cache-` channels are refused.
+- Presence channels and client events work in a cluster. A presence
+  channel's members are kept in Redis and changed by Lua scripts; member
+  events are numbered with the channel's other events, and a joining client
+  gets the list with the position it is true at, so it sees every later
+  change once. Servers record their heartbeat with Redis's clock and take
+  the connections of a server silent for five heartbeats off their
+  channels; a server that finds itself taken for dead, or Redis without its
+  records, puts its connections back. A presence client is disconnected,
+  and gets a fresh list when it reconnects, when the bus is lost or the
+  channel's numbering starts over. Client events go through Redis like API
+  events; `--cluster-client-event-backlog` (10,000) caps those waiting for
+  Redis, and `tickcast_cluster_client_events_dropped_total` counts the ones
+  dropped. While a presence channel has members its numbering in Redis does
+  not expire. `presence-cache-` channels are refused. A cluster needs
+  Redis 7 or later.
 - Helm chart values `pusher.maxPresenceMembers`, `pusher.presenceJoinRate`,
   `pusher.clientEvents` and `pusher.clientEventRate`. The chart refuses
   Pusher with more than one replica unless `cluster.enabled` is set: Pusher
   API events reached only one replica without it.
 - `Subscription::require_every_frame` in `tickcast-core`: a channel whose
   subscribers must get every frame or be told they lagged.
+  `Subscription::skip_to` places a subscription after a given message,
+  even one the hub has not received yet.
 - Clustering. Servers given the same `--cluster-redis-url` share their
   channels through Redis: a message published to any of them is numbered
   once, in Redis, and delivered by all of them with the same sequence number

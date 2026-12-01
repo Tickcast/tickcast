@@ -37,10 +37,17 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 
 /// The frame of an application event on `channel`.
 pub(crate) fn frame(event: &str, channel: &str, data: &str) -> Frame {
+    frame_from(event, channel, data, None)
+}
+
+/// The frame of an event on `channel`, with the user who sent it for a
+/// client event on a presence channel.
+pub(crate) fn frame_from(event: &str, channel: &str, data: &str, user_id: Option<&str>) -> Frame {
     socket::encode(&socket::Event {
         event,
         channel: Some(channel),
         data,
+        user_id,
     })
 }
 

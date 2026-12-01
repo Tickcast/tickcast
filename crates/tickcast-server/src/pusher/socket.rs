@@ -20,7 +20,7 @@ use super::{
 use crate::auth::constant_time_eq;
 use crate::state::Published;
 use crate::state::{AppState, Frame};
-use crate::ws::{self, Dialect, JoinError, Refusal, Refused, Session};
+use crate::ws::{self, Dialect, Handled, JoinError, Refusal, Refused, Session};
 
 /// `GET /app/{key}`: upgrades to a WebSocket that speaks the Pusher protocol.
 ///
@@ -54,6 +54,9 @@ pub(crate) struct Event<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) channel: Option<&'a str>,
     pub(crate) data: &'a str,
+    /// The sender of a client event on a presence channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) user_id: Option<&'a str>,
 }
 
 pub(crate) fn encode<T: Serialize>(frame: &T) -> Frame {
@@ -66,6 +69,7 @@ fn event(name: &str, channel: Option<&str>, data: &str) -> Frame {
         event: name,
         channel,
         data,
+        user_id: None,
     })
 }
 
@@ -152,21 +156,22 @@ struct Subscription {
     channel_data: Option<String>,
 }
 
-/// Handles one client text frame and returns the frames to send back.
-pub(crate) fn handle(session: &mut Session, text: &str) -> Vec<Frame> {
+/// Handles one client text frame: the frames to send back, or a presence
+/// subscription that has to wait for the cluster first.
+pub(crate) fn handle(session: &mut Session, text: &str) -> Handled {
     let Ok(incoming) = serde_json::from_str::<Incoming>(text) else {
-        return vec![error(None, "unrecognised frame")];
+        return Handled::Now(vec![error(None, "unrecognised frame")]);
     };
     let subscription = || {
         incoming
             .data
             .and_then(|data| serde_json::from_str::<Subscription>(data.get()).ok())
     };
-    match incoming.event.as_str() {
+    let replies = match incoming.event.as_str() {
         "pusher:ping" => vec![event("pusher:pong", None, "{}")],
         "pusher:pong" => Vec::new(),
         "pusher:subscribe" => match subscription() {
-            Some(subscription) => subscribe(session, &subscription),
+            Some(subscription) => return subscribe(session, &subscription),
             None => vec![error(None, "subscribe needs a channel")],
         },
         "pusher:unsubscribe" => {
@@ -185,17 +190,19 @@ pub(crate) fn handle(session: &mut Session, text: &str) -> Vec<Frame> {
                 .collect()
         }
         _ => vec![error(None, "unsupported event")],
-    }
+    };
+    Handled::Now(replies)
 }
 
-fn subscribe(session: &mut Session, request: &Subscription) -> Vec<Frame> {
+fn subscribe(session: &mut Session, request: &Subscription) -> Handled {
     let state = session.state.clone();
     let Some(app) = state.pusher.as_ref() else {
-        return Vec::new();
+        return Handled::Now(Vec::new());
     };
     let channel = request.channel.as_str();
+    let refuse = |frame| Handled::Now(vec![frame]);
     if let Err(invalid) = validate_channel(channel) {
-        return vec![subscription_error(channel, "InvalidChannel", invalid, 400)];
+        return refuse(subscription_error(channel, "InvalidChannel", invalid, 400));
     }
     let auth = request.auth.as_deref();
     let mut member = None;
@@ -204,14 +211,10 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Vec<Frame> {
         Access::Private => {
             if !authorized(app, session, channel, auth) {
                 let message = "the subscription's signature is missing or wrong";
-                return vec![subscription_error(channel, "AuthError", message, 401)];
+                return refuse(subscription_error(channel, "AuthError", message, 401));
             }
         }
         Access::Presence => {
-            if state.clustered() {
-                let why = "presence channels are not supported in a cluster yet";
-                return vec![subscription_error(channel, "UnsupportedChannel", why, 501)];
-            }
             // Every join is announced to the members; joining and leaving in
             // a loop must not be a way to flood them.
             let rate = state.config.pusher_presence_join_rate;
@@ -220,27 +223,27 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Vec<Frame> {
                     .is_some_and(|client| client.take(Limited::PresenceJoin, rate))
             {
                 let message = "presence channels joined too often; try again in a second";
-                return vec![subscription_error(channel, "LimitError", message, 429)];
+                return refuse(subscription_error(channel, "LimitError", message, 429));
             }
             let Some(channel_data) = request.channel_data.as_deref() else {
                 let message = "a presence subscription needs channel_data";
-                return vec![subscription_error(channel, "AuthError", message, 401)];
+                return refuse(subscription_error(channel, "AuthError", message, 401));
             };
             // The signature covers the user, so a client cannot pose as another.
             let signed = format!("{channel}:{channel_data}");
             if !authorized(app, session, &signed, auth) {
                 let message = "the subscription's signature is missing or wrong";
-                return vec![subscription_error(channel, "AuthError", message, 401)];
+                return refuse(subscription_error(channel, "AuthError", message, 401));
             }
             match Joining::parse(channel_data) {
                 Ok(joining) => member = Some(joining),
                 Err(why) => {
-                    return vec![subscription_error(channel, "InvalidChannelData", why, 400)]
+                    return refuse(subscription_error(channel, "InvalidChannelData", why, 400))
                 }
             }
         }
         Access::Unsupported(why) => {
-            return vec![subscription_error(channel, "UnsupportedChannel", why, 501)];
+            return refuse(subscription_error(channel, "UnsupportedChannel", why, 501));
         }
     }
 
@@ -255,12 +258,31 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Vec<Frame> {
     };
     if let Some(joining) = member {
         let Some(socket) = pusher_client(session).map(|client| client.socket) else {
-            return Vec::new();
+            return Handled::Now(Vec::new());
         };
         let limits = Limits {
             members: state.config.pusher_max_presence_members,
             list_bytes: state.config.max_payload_bytes,
         };
+        #[cfg(feature = "redis")]
+        if state.cluster.get().is_some() {
+            if session.is_subscribed(&key) {
+                // Joined already, as whoever it joined as.
+                return Handled::Now(Vec::new());
+            }
+            // Subscribed first, so that no member event after the list the
+            // cluster gives can be missed.
+            if let Err(error) = session.join(&key, budget, None) {
+                return Handled::Now(refused(error));
+            }
+            session.require_every_frame(&key);
+            return Handled::Later(Box::new(ClusterJoin {
+                key,
+                channel: channel.to_owned(),
+                joining,
+                limits,
+            }));
+        }
         let me = (session.conn, socket);
         // The hub subscription is made under the channel's member lock, so
         // the list and the member events that follow it fit together.
@@ -271,24 +293,19 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Vec<Frame> {
                 session.require_every_frame(&key);
                 Ok(())
             });
-        return match joined {
+        return Handled::Now(match joined {
             Ok(list) => vec![list],
             Err(NotJoined::Subscribe(error)) => refused(error),
-            Err(NotJoined::Full) => {
-                let message = "the presence channel has as many members as it may";
-                vec![subscription_error(channel, "LimitError", message, 429)]
-            }
+            Err(NotJoined::Full) => vec![presence_full(channel)],
             Err(NotJoined::ListTooLarge) => {
                 session.leave(&key);
-                let message =
-                    "the presence channel's member list would be larger than --max-payload-bytes";
-                vec![subscription_error(channel, "LimitError", message, 429)]
+                vec![presence_list_too_large(channel)]
             }
-        };
+        });
     }
     let joined = match session.join(&key, budget, None) {
         Ok(joined) => joined,
-        Err(error) => return refused(error),
+        Err(error) => return Handled::Now(refused(error)),
     };
     let mut replies = vec![event(
         "pusher_internal:subscription_succeeded",
@@ -303,7 +320,76 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Vec<Frame> {
             None => encode(&json!({"event": "pusher:cache_miss", "channel": channel})),
         });
     }
-    replies
+    Handled::Now(replies)
+}
+
+fn presence_full(channel: &str) -> Frame {
+    let message = "the presence channel has as many members as it may";
+    subscription_error(channel, "LimitError", message, 429)
+}
+
+fn presence_list_too_large(channel: &str) -> Frame {
+    let message = "the presence channel's member list would be larger than --max-payload-bytes";
+    subscription_error(channel, "LimitError", message, 429)
+}
+
+/// A presence subscription in a cluster, waiting for Redis to add the
+/// connection to the channel's members. The connection is subscribed to the
+/// hub already.
+#[cfg(feature = "redis")]
+pub(crate) struct ClusterJoin {
+    key: String,
+    channel: String,
+    joining: Joining,
+    limits: Limits,
+}
+
+#[cfg(feature = "redis")]
+impl ClusterJoin {
+    /// Joins, and returns the frames to answer the subscription with.
+    pub(crate) async fn finish(self, session: &mut Session) -> Vec<Frame> {
+        use crate::cluster::presence::NotJoined as Refused;
+        let Self {
+            key,
+            channel,
+            joining,
+            limits,
+        } = self;
+        let (Some(cluster), Some(socket)) = (
+            session.state.cluster.get().cloned(),
+            pusher_client(session).map(|client| client.socket),
+        ) else {
+            return Vec::new();
+        };
+        let me = (session.conn, socket);
+        match cluster
+            .presence
+            .join((&key, &channel), me, joining, limits)
+            .await
+        {
+            Ok(joined) => {
+                // The list covers everything up to this position. Epoch 0:
+                // Redis has no numbering for the channel, and nothing to skip.
+                if joined.epoch != 0 {
+                    session.skip_to(&key, joined.epoch, joined.seq);
+                }
+                vec![joined.list]
+            }
+            Err(refused) => {
+                session.leave(&key);
+                vec![match refused {
+                    Refused::Full => presence_full(&channel),
+                    Refused::ListTooLarge => presence_list_too_large(&channel),
+                    Refused::Unavailable => {
+                        // Redis may have taken it after all.
+                        cluster.presence.leave(&key, session.conn);
+                        let message = "the cluster is not available; try again";
+                        subscription_error(&channel, "Unavailable", message, 503)
+                    }
+                }]
+            }
+        }
+    }
 }
 
 /// Ends the subscription to `channel`, and the connection's membership if
@@ -316,9 +402,19 @@ fn unsubscribe(session: &mut Session, channel: &str) {
     let key = app.hub_key(channel);
     session.leave(&key);
     if access(channel) == Access::Presence {
-        app.presence
-            .leave(&state.hub, (&key, channel), session.conn);
+        leave_presence(&state, app, (&key, channel), session.conn);
     }
+}
+
+/// Takes connection `conn` off the presence channel `channel`, hub name
+/// `key`: through the cluster when there is one.
+fn leave_presence(state: &AppState, app: &App, (key, channel): (&str, &str), conn: ConnId) {
+    #[cfg(feature = "redis")]
+    if let Some(cluster) = state.cluster.get() {
+        cluster.presence.leave(key, conn);
+        return;
+    }
+    app.presence.leave(&state.hub, (key, channel), conn);
 }
 
 /// Takes a connection that is going away off the hub channel `key`'s
@@ -329,7 +425,7 @@ pub(crate) fn release(state: &AppState, conn: ConnId, key: &str) {
     };
     if let Some(channel) = app.channel_of(key) {
         if access(channel) == Access::Presence {
-            app.presence.leave(&state.hub, (key, channel), conn);
+            leave_presence(state, app, (key, channel), conn);
         }
     }
 }
@@ -351,12 +447,6 @@ fn client_event(
     };
     if !state.config.pusher_client_events {
         return Err(error(None, "client events are not enabled on this server"));
-    }
-    if state.clustered() {
-        return Err(error(
-            None,
-            "client events are not supported in a cluster yet",
-        ));
     }
     if name.len() > MAX_EVENT_NAME_LEN {
         return Err(error(None, "an event name has at most 200 characters"));
@@ -388,7 +478,7 @@ fn client_event(
         ));
     }
     let user_id = match access {
-        Access::Presence => app.presence.user_of(&key, session.conn),
+        Access::Presence => user_of(&state, app, &key, session.conn),
         _ => None,
     };
     // A string is sent on as that string; anything else as its JSON text,
@@ -400,12 +490,7 @@ fn client_event(
         Some(raw) => raw.get().to_owned(),
         None => "null".to_owned(),
     };
-    let frame = encode(&ClientEvent {
-        event: name,
-        channel,
-        data: &text,
-        user_id: user_id.as_deref(),
-    });
+    let frame = super::frame_from(name, channel, &text, user_id.as_deref());
     // The same limit as for events from the API, measured as it travels.
     if frame.len() > state.config.max_payload_bytes + CLIENT_EVENT_ENVELOPE_BYTES {
         return Err(error(
@@ -425,11 +510,43 @@ fn client_event(
         ));
     }
     let socket = client.socket;
+    #[cfg(feature = "redis")]
+    if let Some(cluster) = state.cluster.get() {
+        // Numbered and delivered by every server, like an event from the
+        // API; the sender's server keeps it from the sender.
+        let data = serde_json::value::to_raw_value(&text)
+            .map_err(|_| error(None, "the event's data cannot be sent"))?;
+        let socket_id = app.socket_id(socket);
+        cluster.presence.publish(
+            &key,
+            &crate::cluster::Wire {
+                k: crate::cluster::Kind::Pusher,
+                r: false,
+                c: channel,
+                d: &data,
+                e: Some(name),
+                s: Some(&socket_id),
+                a: Some(app.id()),
+                u: user_id.as_deref(),
+            },
+        );
+        return Ok(());
+    }
     state.hub.publish_transient(&key, |_| Published {
         text: frame,
         except: Some(socket),
     });
     Ok(())
+}
+
+/// The user connection `conn` joined the presence channel `key` as.
+fn user_of(state: &AppState, app: &App, key: &str, conn: ConnId) -> Option<Box<str>> {
+    #[cfg(feature = "redis")]
+    if let Some(cluster) = state.cluster.get() {
+        return cluster.presence.user_of(key, conn);
+    }
+    let _ = state;
+    app.presence.user_of(key, conn)
 }
 
 /// The Pusher half of a connection's state.
@@ -438,16 +555,6 @@ fn pusher_client(session: &mut Session) -> Option<&mut Client> {
         Dialect::Pusher(client) => Some(client),
         Dialect::Native(_) => None,
     }
-}
-
-/// A client event as it reaches the other subscribers.
-#[derive(Serialize)]
-struct ClientEvent<'a> {
-    event: &'a str,
-    channel: &'a str,
-    data: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user_id: Option<&'a str>,
 }
 
 /// Checks the signature a private or presence channel needs:

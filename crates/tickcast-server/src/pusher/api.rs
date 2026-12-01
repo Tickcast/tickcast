@@ -44,8 +44,6 @@ pub(crate) enum ApiError {
     TooLarge(usize),
     #[error("{0}")]
     Unavailable(String),
-    #[error("{0}")]
-    Unsupported(&'static str),
 }
 
 impl IntoResponse for ApiError {
@@ -56,7 +54,6 @@ impl IntoResponse for ApiError {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         };
         (status, Json(json!({"error": self.to_string()}))).into_response()
     }
@@ -180,14 +177,18 @@ pub(crate) async fn users(
             "{channel}: only presence channels have users"
         )));
     }
-    if state.clustered() {
-        return Err(ApiError::Unsupported(
-            "presence channels are not supported in a cluster yet",
-        ));
+    let key = app.hub_key(&channel);
+    #[cfg(feature = "redis")]
+    if let Some(cluster) = state.cluster.get() {
+        let users = crate::cluster::presence::users(cluster, &key)
+            .await
+            .map_err(|error| ApiError::Unavailable(format!("cluster unavailable: {error}")))?;
+        let users: Vec<_> = users.iter().map(|id| json!({"id": id})).collect();
+        return Ok(Json(json!({"users": users})));
     }
     let users: Vec<_> = app
         .presence
-        .users(&app.hub_key(&channel))
+        .users(&key)
         .iter()
         .map(|id| json!({"id": id}))
         .collect();
@@ -327,6 +328,7 @@ async fn publish(state: &AppState, trigger: &Trigger) -> Result<(), ApiError> {
                 // Each server matches it against the ids it issued itself.
                 s: trigger.socket_id.as_deref(),
                 a: Some(app.id()),
+                u: None,
             };
             cluster
                 .publish(state, &app.hub_key(channel), &wire)
