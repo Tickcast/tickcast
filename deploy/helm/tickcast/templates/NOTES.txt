@@ -18,10 +18,11 @@ From outside, through the ingress:
 
 WARNING: auth.dev is on. Anyone who can reach the server can connect and publish.
 {{- end }}
-{{- if gt (int .Values.replicaCount) 1 }}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.cluster.enabled) }}
 
-{{ .Values.replicaCount }} replicas: publish through Redis only. A message sent to the
-HTTP API reaches only the clients of the one replica that received it.
+{{ .Values.replicaCount }} replicas without cluster.enabled: publish through Redis only. A
+message sent to the HTTP API reaches only the clients of the one replica that
+received it.
 {{- end }}
 
 Check it from your machine, with the repository's smoke test:

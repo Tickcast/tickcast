@@ -1,6 +1,8 @@
 //! State shared by every connection and HTTP handler.
 
 use std::sync::atomic::AtomicU64;
+#[cfg(feature = "redis")]
+use std::sync::{Arc, OnceLock};
 
 use axum::extract::ws::Utf8Bytes;
 use serde_json::value::RawValue;
@@ -49,6 +51,20 @@ pub struct AppState {
     /// Open WebSocket connections that speak the Pusher protocol.
     pub(crate) pusher_connections: AtomicU64,
     pub(crate) shutdown: watch::Receiver<bool>,
+    /// The link to the other servers, with `--cluster-redis-url`. Set once,
+    /// before the server accepts connections.
+    #[cfg(feature = "redis")]
+    pub(crate) cluster: OnceLock<Arc<crate::cluster::Cluster>>,
+}
+
+/// Why a message was not published.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PublishError {
+    #[error(transparent)]
+    Channel(#[from] ChannelError),
+    #[cfg(feature = "redis")]
+    #[error(transparent)]
+    Cluster(#[from] crate::cluster::Unavailable),
 }
 
 impl AppState {
@@ -62,11 +78,42 @@ impl AppState {
             rejected: AtomicU64::new(0),
             pusher_connections: AtomicU64::new(0),
             shutdown,
+            #[cfg(feature = "redis")]
+            cluster: OnceLock::new(),
             config,
         }
     }
 
-    /// Publishes `data` to `channel`. Every ingest path (HTTP, Redis) ends here.
+    /// Publishes `data` to `channel` from the HTTP API: through the cluster
+    /// when there is one, so that every server delivers it, and here
+    /// otherwise. `subscribers` in the outcome counts this server's only.
+    pub(crate) async fn publish_api(
+        &self,
+        channel: &str,
+        data: Box<RawValue>,
+    ) -> Result<PublishOutcome, PublishError> {
+        #[cfg(feature = "redis")]
+        if let Some(cluster) = self.cluster.get() {
+            validate_channel(channel)?;
+            let wire = crate::cluster::Wire {
+                k: crate::cluster::Kind::Native,
+                r: self.config.hub().retain_last,
+                c: channel,
+                d: &data,
+                e: None,
+                s: None,
+            };
+            let seq = cluster.publish(self, channel, &wire).await?;
+            return Ok(PublishOutcome {
+                seq,
+                subscribers: self.hub.subscribers(channel),
+            });
+        }
+        Ok(self.publish(channel, data)?)
+    }
+
+    /// Publishes `data` to `channel` on this server alone. Every ingest path
+    /// ends here when there is no cluster.
     pub fn publish(
         &self,
         channel: &str,

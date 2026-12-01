@@ -80,25 +80,60 @@ env:
 [`deploy/helm/tickcast/README.md`](../deploy/helm/tickcast/README.md) lists the
 chart's values.
 
-### One replica, or Redis
+### Several replicas: a cluster
 
-Tickcast keeps its channels in the memory of its process, so each replica is
-a separate server. A message published to the HTTP API reaches the clients of
-the one replica that received it. You can run more than one replica only if
-every message is published through Redis, which every replica reads:
+With `cluster.enabled` the replicas share their channels through Redis:
 
 ```yaml
-replicaCount: 3
-redis:
+replicaCount: 2
+cluster:
   enabled: true
 auth:
-  existingSecret: tickcast-secrets   # with redis-url
+  existingSecret: tickcast-secrets   # with cluster-redis-url
 ```
 
-In that setup, recovery after a reconnect works only if the client reconnects
-to the same replica, because each replica numbers its channels separately. A
-client that lands on another replica is told it could not recover and gets the
-latest value. Clustering, where replicas share channels, is on the roadmap.
+- **Publish to any replica.** A message accepted by one replica is delivered
+  by all of them, to every client, with the same sequence number and epoch.
+- **Clients can move.** When a replica goes away, its clients reconnect to
+  another and recover what they missed, as they would on one server.
+- **Last values survive restarts.** A replica that starts loads every
+  channel's last value from Redis before it takes connections, so a client
+  never finds a channel empty that is not. Kubernetes waits for that through
+  the chart's startup probe.
+
+How it works: a replica that accepts a message has a script in Redis give
+it the channel's next sequence number, keep it as the channel's last value and
+broadcast it to every replica, in one atomic step. Every replica, the one that
+accepted it included, delivers it from that broadcast. See
+`crates/tickcast-server/src/cluster.rs` for the details.
+
+What it costs and needs:
+
+- **Redis is in the publish path.** A publish takes one Redis round trip
+  more, and is refused with HTTP 503 while Redis cannot be reached. Clients
+  stay connected meanwhile, and the replicas reconnect by themselves when
+  Redis is back.
+- **Use a Redis that keeps its data**, with persistence or a managed service.
+  If Redis loses a channel's state anyway, the replicas carry its numbering
+  on from what they hold; when none of them holds the channel, the numbering
+  starts over, and clients still on it are asked to reconnect (WebSocket
+  close code 1012) and told they may have missed messages.
+- **Recovery on another replica needs that replica to have kept the
+  channel's recent messages.** A replica keeps them while some client of its
+  own is on the channel. For channels a single client follows, run with
+  `TICKCAST_BUFFER_IDLE_CHANNELS: "true"` in `env`, at the cost of memory for
+  every channel.
+- **Every replica handles every message,** so adding replicas adds room for
+  connections, not for publishing.
+- **Publish through the HTTP API** (or Pusher's). Messages a backend puts on
+  Redis pub/sub itself (`redis.enabled`) cannot be numbered for the whole
+  cluster, so the two cannot be combined.
+- **One Redis, not Redis Cluster.** A Sentinel-managed or managed Redis with
+  a single primary works; sharded Redis Cluster is not supported yet.
+
+The older way to run several replicas, `redis.enabled` with every message
+published through Redis, still works. There each replica numbers channels on
+its own, so a client that moves to another replica cannot recover.
 
 ### Ingress
 
@@ -131,7 +166,8 @@ the ingress; Tickcast itself speaks plain HTTP.
 - **Memory limit.** Size it for connections plus messages: every channel keeps
   up to `--channel-buffer` messages for subscribers that are behind.
 - **Shutdown.** On SIGTERM the server closes every connection with code 1001
-  and exits; clients reconnect, to another pod if there is one.
+  and exits; clients reconnect, to another pod if there is one. In a
+  cluster they recover what they missed there.
 - **Secrets.** Keep the JWT secret and API key in a Secret you manage, and
   rotate them by updating it and restarting the pods.
 - **Pusher compatibility.** Pusher clients connect without a token; read

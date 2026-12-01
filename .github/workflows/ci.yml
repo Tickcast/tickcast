@@ -19,6 +19,16 @@ jobs:
   check:
     name: fmt, clippy, test
     runs-on: ubuntu-latest
+    # The cluster tests in tests/cluster.rs need a Redis.
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s
+          --health-timeout 2s --health-retries 15
+    env:
+      TICKCAST_TEST_REDIS: redis://127.0.0.1:6379
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

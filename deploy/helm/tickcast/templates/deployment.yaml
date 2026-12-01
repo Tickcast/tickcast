@@ -84,6 +84,15 @@ spec:
             - name: TICKCAST_REDIS_PREFIX
               value: {{ .Values.redis.prefix | quote }}
             {{- end }}
+            {{- if .Values.cluster.enabled }}
+            - name: TICKCAST_CLUSTER_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: cluster-redis-url
+            - name: TICKCAST_CLUSTER_PREFIX
+              value: {{ .Values.cluster.prefix | quote }}
+            {{- end }}
             {{- if .Values.pusher.enabled }}
             - name: TICKCAST_PUSHER_APP_ID
               value: {{ .Values.pusher.appId | quote }}
@@ -103,6 +112,14 @@ spec:
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
+          # A replica in a cluster loads every channel's last value before it
+          # listens, which can take a while with very many channels.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 150
           readinessProbe:
             httpGet:
               path: /healthz

@@ -292,12 +292,18 @@ export class Tickcast {
           break;
         }
         const recovered = frame.recovered === true;
-        // The numbering started again if the epoch changed. A server from
-        // before epochs shows it only by counting from a lower number.
+        // The numbering started again if the epoch changed. Epoch 0 means
+        // the server has no numbering for the channel yet, which says
+        // nothing about what came before, so it counts as a restart too. A
+        // server from before epochs shows it only by counting from a lower
+        // number.
+        const known = (epoch: number | undefined) => epoch !== undefined && epoch !== 0;
         const restarted =
-          channel.epoch !== undefined && frame.epoch !== undefined
-            ? frame.epoch !== channel.epoch
-            : channel.lastSeq !== undefined && frame.seq < channel.lastSeq;
+          frame.epoch === 0
+            ? channel.lastSeq !== undefined
+            : known(channel.epoch) && frame.epoch !== undefined
+              ? frame.epoch !== channel.epoch
+              : channel.lastSeq !== undefined && frame.seq < channel.lastSeq;
         if (restarted && channel.lastSeq !== undefined) {
           // Nothing can be said about what was published in between.
           channel.lastSeq = undefined;
@@ -388,7 +394,8 @@ export class Tickcast {
    * channel before. The server sends it when it still has it.
    */
   #sendSubscribe(name: string, channel: Channel): void {
-    if (channel.lastSeq !== undefined && channel.epoch !== undefined) {
+    // Epoch 0 promises nothing, so there is nothing to resume.
+    if (channel.lastSeq !== undefined && channel.epoch !== undefined && channel.epoch !== 0) {
       this.#send({ op: "sub", ch: name, since: channel.lastSeq, epoch: channel.epoch });
     } else {
       this.#send({ op: "sub", ch: name });

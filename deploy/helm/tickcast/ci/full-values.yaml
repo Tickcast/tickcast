@@ -2,7 +2,7 @@
 replicaCount: 3
 auth:
   existingSecret: tickcast-secrets
-redis:
+cluster:
   enabled: true
 pusher:
   enabled: true

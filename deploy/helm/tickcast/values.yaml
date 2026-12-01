@@ -1,8 +1,8 @@
-# Tickcast keeps every channel in the memory of its process. Each replica is
-# therefore a separate server: a message published to one replica reaches only
-# the clients connected to that replica. More than one replica works only when
-# every message is published through Redis, which every replica reads; the
-# chart refuses `replicaCount` above 1 without `redis.enabled`.
+# More than one replica needs `cluster.enabled`: the replicas then share
+# their channels through Redis, so a message published to any of them reaches
+# every client, and a client can move between them without losing messages.
+# The chart refuses `replicaCount` above 1 without it (or without
+# `redis.enabled`, the older way: every message published through Redis).
 replicaCount: 1
 
 image:
@@ -25,7 +25,8 @@ auth:
   jwtSecret: ""
   apiKey: ""
   # A Secret you manage, with the keys `jwt-secret` and `api-key`, and
-  # `redis-url` and `pusher-app-secret` when those features are on.
+  # `redis-url`, `cluster-redis-url` and `pusher-app-secret` when those
+  # features are on.
   existingSecret: ""
 
 redis:
@@ -34,6 +35,16 @@ redis:
   # redis://host:6379, or `redis-url` in `auth.existingSecret`.
   url: ""
   prefix: "tickcast:"
+
+cluster:
+  # Share channels with the other replicas through Redis. Use a Redis that
+  # is not lost when it restarts (persistence, or a managed one): the
+  # cluster keeps each channel's numbering and last value there.
+  enabled: false
+  # redis://host:6379, or `cluster-redis-url` in `auth.existingSecret`.
+  redisUrl: ""
+  # Lets several clusters share one Redis.
+  prefix: "tickcast:cluster:"
 
 pusher:
   # Speak the Pusher protocol too. Read docs/pusher.md before exposing it:

@@ -113,6 +113,9 @@ strips the prefix to get the channel name.
 
 - **Channels and subscriptions** over WebSocket with a small JSON protocol
   ([docs/protocol.md](docs/protocol.md)).
+- **Runs as a cluster.** Several servers share their channels through Redis:
+  publish to any of them, and clients that move from one to another recover
+  what they missed ([docs/deploy.md](docs/deploy.md)).
 - **Two ways to publish:** an HTTP API, or Redis pub/sub if your backend
   already publishes there.
 - **Last value on subscribe.** A client that joins late immediately gets the
@@ -240,6 +243,8 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--dev` | `TICKCAST_DEV` | off | Allow starting without the two secrets |
 | `--redis-url` | `TICKCAST_REDIS_URL` | none | Enable Redis ingest |
 | `--redis-prefix` | `TICKCAST_REDIS_PREFIX` | `tickcast:` | Redis channel prefix to forward |
+| `--cluster-redis-url` | `TICKCAST_CLUSTER_REDIS_URL` | none | Share channels with every server given the same Redis and prefix |
+| `--cluster-prefix` | `TICKCAST_CLUSTER_PREFIX` | `tickcast:cluster:` | Prefix of the cluster's Redis keys |
 | `--pusher-app-id` | `TICKCAST_PUSHER_APP_ID` | none | With the next two, turns on Pusher compatibility |
 | `--pusher-app-key` | `TICKCAST_PUSHER_APP_KEY` | none | Key Pusher clients connect with |
 | `--pusher-app-secret` | `TICKCAST_PUSHER_APP_SECRET` | none | Secret that signs Pusher API requests and private channels |
@@ -283,7 +288,7 @@ deploy/smoke.mjs   End-to-end check of a running server.
 - Longer history: recovery beyond the channel buffer and across restarts.
 - Delta compression for JSON payloads.
 - Pusher presence channels and client events.
-- Multi-node clustering.
+- Clustering on sharded Redis Cluster, and Redis pub/sub publishing in a cluster.
 - Client SDKs for Swift and Kotlin.
 - Benchmarks on dedicated hardware with the load generator on its own machine.
 

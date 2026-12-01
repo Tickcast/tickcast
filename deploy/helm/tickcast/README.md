@@ -15,13 +15,16 @@ helm install realtime deploy/helm/tickcast -n realtime \
 
 | Value | Default | Meaning |
 |---|---|---|
-| `replicaCount` | `1` | More than 1 needs `redis.enabled`: every replica keeps its own channels |
+| `replicaCount` | `1` | More than 1 needs `cluster.enabled` |
 | `image.repository` | `ghcr.io/tickcast/tickcast` | |
 | `image.tag` | the chart's `appVersion` | |
 | `auth.dev` | `false` | No token, open publish API. Development only |
 | `auth.jwtSecret`, `auth.apiKey` | none | Put into a Secret the chart creates |
-| `auth.existingSecret` | none | Your Secret, with `jwt-secret`, `api-key`, and `redis-url`, `pusher-app-secret` when used |
-| `redis.enabled` | `false` | Read messages from Redis pub/sub |
+| `auth.existingSecret` | none | Your Secret, with `jwt-secret`, `api-key`, and `redis-url`, `cluster-redis-url`, `pusher-app-secret` when used |
+| `cluster.enabled` | `false` | Replicas share their channels through Redis |
+| `cluster.redisUrl` | none | Or `cluster-redis-url` in the Secret |
+| `cluster.prefix` | `tickcast:cluster:` | Prefix of the cluster's Redis keys |
+| `redis.enabled` | `false` | Read messages from Redis pub/sub; not with `cluster.enabled` |
 | `redis.url` | none | Or `redis-url` in the Secret |
 | `redis.prefix` | `tickcast:` | Redis channel prefix |
 | `pusher.enabled` | `false` | Speak the Pusher protocol; see `docs/pusher.md` first |

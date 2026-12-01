@@ -52,14 +52,14 @@ pub(crate) fn admit(state: &AppState, conn: ConnId, client: &mut Client) {
 /// A frame sent to a Pusher client. `data` is a string, which for most
 /// events holds JSON; that is how the protocol carries it.
 #[derive(Serialize)]
-pub(super) struct Event<'a> {
-    pub(super) event: &'a str,
+pub(crate) struct Event<'a> {
+    pub(crate) event: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) channel: Option<&'a str>,
-    pub(super) data: &'a str,
+    pub(crate) channel: Option<&'a str>,
+    pub(crate) data: &'a str,
 }
 
-pub(super) fn encode<T: Serialize>(frame: &T) -> Frame {
+pub(crate) fn encode<T: Serialize>(frame: &T) -> Frame {
     // Serializing these plain structs cannot fail.
     serde_json::to_string(frame).unwrap_or_default().into()
 }

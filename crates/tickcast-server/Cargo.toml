@@ -41,6 +41,8 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
+# Cluster tests read and change the cluster's state in Redis directly.
+redis.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true
 

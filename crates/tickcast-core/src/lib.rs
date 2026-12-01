@@ -11,7 +11,7 @@ mod hub;
 mod stats;
 
 pub use hub::{
-    ConnId, Hub, HubConfig, HubError, Lagged, PublishOutcome, Resume, SlowConsumerPolicy,
+    ConnId, DrainError, Hub, HubConfig, HubError, PublishOutcome, Resume, SlowConsumerPolicy,
     Subscribed, Subscription,
 };
 pub use stats::StatsSnapshot;

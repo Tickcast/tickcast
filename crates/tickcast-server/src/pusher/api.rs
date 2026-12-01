@@ -15,7 +15,6 @@ use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::socket::{encode, Event};
 use super::{hex, is_cache, validate_channel, App};
 use crate::auth::constant_time_eq;
 use crate::state::{AppState, Published};
@@ -42,6 +41,8 @@ pub(crate) enum ApiError {
     Invalid(String),
     #[error("event data is larger than {0} bytes")]
     TooLarge(usize),
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 impl IntoResponse for ApiError {
@@ -51,6 +52,7 @@ impl IntoResponse for ApiError {
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         };
         (status, Json(json!({"error": self.to_string()}))).into_response()
     }
@@ -179,7 +181,7 @@ pub(crate) async fn events(
     let trigger: Trigger =
         serde_json::from_slice(&body).map_err(|error| ApiError::Invalid(error.to_string()))?;
     check(&state, &trigger)?;
-    publish(&state, &trigger);
+    publish(&state, &trigger).await?;
     Ok(Json(json!({})))
 }
 
@@ -206,7 +208,7 @@ pub(crate) async fn batch_events(
         check(&state, trigger)?;
     }
     for trigger in &batch.batch {
-        publish(&state, trigger);
+        publish(&state, trigger).await?;
     }
     Ok(Json(json!({})))
 }
@@ -260,11 +262,34 @@ fn check(state: &AppState, trigger: &Trigger) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Publishes an event that [`check`] has accepted.
-fn publish(state: &AppState, trigger: &Trigger) {
+/// Publishes an event that [`check`] has accepted: through the cluster when
+/// there is one, so that every server delivers it, and here otherwise.
+async fn publish(state: &AppState, trigger: &Trigger) -> Result<(), ApiError> {
     let Some(app) = state.pusher.as_ref() else {
-        return;
+        return Ok(());
     };
+    #[cfg(feature = "redis")]
+    if let Some(cluster) = state.cluster.get() {
+        // The data travels as the JSON string it is in the event.
+        let data = serde_json::value::to_raw_value(&trigger.data)
+            .map_err(|error| ApiError::Invalid(error.to_string()))?;
+        for channel in targets(trigger) {
+            let wire = crate::cluster::Wire {
+                k: crate::cluster::Kind::Pusher,
+                r: is_cache(channel),
+                c: channel,
+                d: &data,
+                e: Some(&trigger.name),
+                // Each server matches it against the ids it issued itself.
+                s: trigger.socket_id.as_deref(),
+            };
+            cluster
+                .publish(state, &app.hub_key(channel), &wire)
+                .await
+                .map_err(|unavailable| ApiError::Unavailable(unavailable.to_string()))?;
+        }
+        return Ok(());
+    }
     // A socket id this server did not issue excludes nobody.
     let except = trigger
         .socket_id
@@ -274,11 +299,7 @@ fn publish(state: &AppState, trigger: &Trigger) {
         // Encoded only if the hub takes the event: an ordinary channel
         // nobody is subscribed to costs no more than the lookup.
         let frame = |_seq| Published {
-            text: encode(&Event {
-                event: &trigger.name,
-                channel: Some(channel),
-                data: &trigger.data,
-            }),
+            text: super::frame(&trigger.name, channel, &trigger.data),
             except,
         };
         let key = app.hub_key(channel);
@@ -289,6 +310,7 @@ fn publish(state: &AppState, trigger: &Trigger) {
             state.hub.publish_transient(&key, frame);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

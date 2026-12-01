@@ -293,6 +293,31 @@ test("reports a gap of unknown size when the channel's epoch changed", async (t)
   assert.deepEqual(FakeSocket.latest.sent, [{ op: "sub", ch: "odds", since: 8, epoch: 78 }]);
 });
 
+test("treats epoch 0 as no numbering: no resume, and a gap if it had messages", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const realtime = client({ minReconnectDelay: 100 });
+  const seen: number[] = [];
+  const gaps: Gap[] = [];
+  realtime.subscribe("odds", { onMessage: (message) => seen.push(message.seq), onGap: (gap) => gaps.push(gap) });
+  await settle();
+  FakeSocket.latest.hello();
+  // A cluster server that has not seen the channel numbered yet.
+  FakeSocket.latest.receive({ op: "sub_ok", ch: "odds", seq: 0, epoch: 0 });
+  FakeSocket.latest.receive({ op: "msg", ch: "odds", seq: 12, data: null });
+
+  FakeSocket.latest.drop();
+  t.mock.timers.tick(100);
+  await settle();
+  FakeSocket.latest.hello();
+  assert.deepEqual(FakeSocket.latest.sent, [{ op: "sub", ch: "odds" }], "no resume under epoch 0");
+  // Another server that does not know the channel's numbers either.
+  FakeSocket.latest.receive({ op: "sub_ok", ch: "odds", seq: 0, epoch: 0 });
+  FakeSocket.latest.receive({ op: "msg", ch: "odds", seq: 3, data: null });
+
+  assert.deepEqual(seen, [12, 3], "a lower number is not taken for a duplicate");
+  assert.deepEqual(gaps, [{ channel: "odds", missed: undefined }]);
+});
+
 test("asks for a fresh token on every connection", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   let issued = 0;
