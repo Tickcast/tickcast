@@ -3,10 +3,10 @@ name: tickcast
 description: Self-hosted realtime WebSocket fan-out gateway
 type: application
 # The chart's own version. Bump it whenever anything in this directory changes.
-version: 0.2.0
+version: 0.3.0
 # The Tickcast release whose image the chart runs by default. The release
 # process keeps it equal to the version in Cargo.toml.
-appVersion: "0.2.0"
+appVersion: "0.3.0"
 home: https://github.com/Tickcast/tickcast
 sources:
   - https://github.com/Tickcast/tickcast

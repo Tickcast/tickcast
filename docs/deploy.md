@@ -15,8 +15,7 @@ docker pull ghcr.io/tickcast/tickcast:$VERSION
 
 A release `1.2.3` is tagged `1.2.3`, `1.2` (which moves to the newest patch
 release) and `latest`. Pre-releases get only their own version. Pin a version
-in production. Images exist from the first release after 0.2.0; until then,
-build one from source:
+in production. To build an image from source instead:
 
 ```sh
 docker build -t tickcast .
