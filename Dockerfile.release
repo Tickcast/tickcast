@@ -1,0 +1,16 @@
+# syntax=docker/dockerfile:1
+
+# The release image: the Linux binaries the release workflow built, one per
+# architecture, at dist/<amd64|arm64>/tickcast. Nothing is compiled here, so
+# a multi-architecture image needs no emulation. Keep it the same image as
+# the final stage of Dockerfile.
+FROM gcr.io/distroless/cc-debian12:nonroot
+ARG TARGETARCH
+LABEL org.opencontainers.image.title="Tickcast" \
+      org.opencontainers.image.description="Self-hosted realtime WebSocket fan-out gateway" \
+      org.opencontainers.image.source="https://github.com/Tickcast/tickcast" \
+      org.opencontainers.image.licenses="Apache-2.0"
+COPY dist/${TARGETARCH}/tickcast /usr/local/bin/tickcast
+COPY LICENSE /usr/share/doc/tickcast/LICENSE
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/tickcast"]

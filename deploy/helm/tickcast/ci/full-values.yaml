@@ -1,0 +1,32 @@
+# Every optional part turned on, to validate all templates.
+replicaCount: 3
+auth:
+  existingSecret: tickcast-secrets
+redis:
+  enabled: true
+pusher:
+  enabled: true
+  appId: app-id
+  appKey: app-key
+  maxConnections: 50000
+env:
+  TICKCAST_SLOW_CONSUMER: conflate
+  TICKCAST_MAX_CONNECTIONS: "200000"
+resources:
+  requests:
+    cpu: "1"
+    memory: 512Mi
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: realtime.example.com
+  tls:
+    - secretName: realtime-tls
+      hosts:
+        - realtime.example.com
+metrics:
+  serviceMonitor:
+    enabled: true
+podDisruptionBudget:
+  enabled: true

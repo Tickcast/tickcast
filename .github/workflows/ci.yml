@@ -61,3 +61,87 @@ jobs:
         env:
           TICKCAST_BIN: ${{ github.workspace }}/target/debug/tickcast
 
+  deploy:
+    name: Docker image and Helm chart
+    runs-on: ubuntu-latest
+    env:
+      KUBECONFORM_VERSION: v0.8.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the image from source
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: tickcast:ci
+      # The release workflow puts each architecture's own binary in dist/.
+      # The one binary built here, in both places, is enough to check that
+      # Dockerfile.release assembles for both.
+      - name: Stage a binary for Dockerfile.release
+        run: |
+          mkdir -p dist/amd64 dist/arm64
+          id=$(docker create tickcast:ci)
+          docker cp "$id:/usr/local/bin/tickcast" dist/amd64/tickcast
+          docker rm "$id"
+          cp dist/amd64/tickcast dist/arm64/tickcast
+      - name: Build the release image for amd64 and arm64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+      - name: Load the release image for amd64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: tickcast:release
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2
+      - name: Lint the chart and validate what it renders
+        run: |
+          archive="kubeconform-linux-amd64.tar.gz"
+          base="https://github.com/yannh/kubeconform/releases/download/$KUBECONFORM_VERSION"
+          curl -fsSLO "$base/$archive"
+          curl -fsSL "$base/CHECKSUMS" | grep " $archive\$" | sha256sum -c
+          tar -xzf "$archive" kubeconform
+          for values in deploy/helm/tickcast/ci/*-values.yaml; do
+            echo "::group::$values"
+            helm lint --strict deploy/helm/tickcast -f "$values"
+            helm template ci deploy/helm/tickcast -f "$values" \
+              | ./kubeconform -strict -summary -ignore-missing-schemas
+            echo "::endgroup::"
+          done
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: tickcast-ci
+      # Installed with secrets, under the strictest pod security standard,
+      # then a message goes through it end to end.
+      - name: Install the chart in a cluster and send a message through it
+        run: |
+          kind load docker-image tickcast:release --name tickcast-ci
+          kubectl create namespace realtime
+          kubectl label namespace realtime pod-security.kubernetes.io/enforce=restricted
+          helm install rt deploy/helm/tickcast -n realtime --wait --timeout 180s \
+            --set image.repository=tickcast --set image.tag=release --set image.pullPolicy=Never \
+            --set auth.jwtSecret=ci-jwt-secret --set auth.apiKey=ci-api-key
+          kubectl -n realtime port-forward svc/rt-tickcast 8080:8080 &
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          TICKCAST_JWT_SECRET=ci-jwt-secret TICKCAST_API_KEY=ci-api-key \
+            node deploy/smoke.mjs http://127.0.0.1:8080
+      - name: Show the server's logs
+        if: failure()
+        run: kubectl -n realtime logs deploy/rt-tickcast --tail 100 || true
+

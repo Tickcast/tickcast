@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Logs carry no terminal colour codes when the output is not a terminal,
+  so container log collectors get plain text.
+
 - **Breaking:** messages are no longer queued per connection. Each channel
   keeps its recent messages once and subscribers read them from there. With
   a smaller connection task as well, an idle connection takes 2.8 KB instead
@@ -50,6 +53,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- A container image for amd64 and arm64, published by every release to
+  `ghcr.io/tickcast/tickcast`. It is distroless, runs as a non-root user and
+  needs no writable filesystem.
+- A Helm chart in `deploy/helm/tickcast`, which runs under the `restricted`
+  Pod Security Standard and refuses settings that cannot work, such as
+  several replicas without Redis. CI installs it in a kind cluster and sends
+  a message through it.
+- `deploy/smoke.mjs`, an end-to-end check of a running server, and
+  `docs/deploy.md`, the deployment guide.
 - Recovery on reconnect. `sub` takes `since` and `epoch`; if the channel
   still holds every message after `since`, `sub_ok` says `"recovered": true`
   and those messages follow in order. `sub_ok` now always carries the

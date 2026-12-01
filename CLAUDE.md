@@ -26,6 +26,11 @@ channel lives in the hub under a name no Tickcast channel can have
 (`pusher::App::hub_key`), so the two protocols never share a channel.
 `compat/pusher` runs Pusher's own JavaScript libraries against the binary.
 
+`Dockerfile` builds the image from source; `Dockerfile.release` assembles the
+release image from the binaries the release workflow built. Keep their final
+stages the same. The Helm chart is in `deploy/helm/tickcast`; CI installs it in
+a kind cluster and runs `deploy/smoke.mjs` through it.
+
 ## Commands
 
 ```sh
