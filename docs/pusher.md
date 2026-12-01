@@ -25,6 +25,10 @@ tickcast --jwt-secret "$JWT_SECRET" --api-key "$API_KEY" \
 | `--pusher-app-secret` | `TICKCAST_PUSHER_APP_SECRET` | Secret that signs API requests and private channel subscriptions |
 | `--pusher-max-connections` | `TICKCAST_PUSHER_MAX_CONNECTIONS` | Most Pusher clients connected at once; `0`, the default, is no limit of their own |
 | `--pusher-max-channels` | `TICKCAST_PUSHER_MAX_CHANNELS` | A Pusher subscription creates no new channel once the server holds this many (default 500,000) |
+| `--pusher-max-presence-members` | `TICKCAST_PUSHER_MAX_PRESENCE_MEMBERS` | Users on one presence channel (default 100, as on Pusher) |
+| `--pusher-presence-join-rate` | `TICKCAST_PUSHER_PRESENCE_JOIN_RATE` | Presence channels one connection may join per second (default 10); `0` is no limit |
+| `--pusher-client-events` | `TICKCAST_PUSHER_CLIENT_EVENTS` | Let clients send events to each other; see [Client events](#client-events). Off by default |
+| `--pusher-client-event-rate` | `TICKCAST_PUSHER_CLIENT_EVENT_RATE` | Client events one connection may send per second (default 10, as on Pusher); `0` is no limit |
 
 One server answers for one application.
 
@@ -102,16 +106,78 @@ application's id, key and secret.
 | `POST /apps/{id}/batch_events` | Yes, up to 10 events, all or none |
 | Request signing (`auth_key`, `auth_timestamp`, `body_md5`, `auth_signature`) | Yes, timestamps within 10 minutes |
 | `socket_id`, to keep an event from the connection that caused it | Yes |
-| Presence channels (`presence-`) | No. The subscription is refused with `pusher:subscription_error` |
-| Client events (`client-...`) | No. Answered with `pusher:error` |
+| Presence channels (`presence-`) | Yes, on a single server; see below |
+| `GET /apps/{id}/channels/{channel}/users` | Yes |
+| Client events (`client-...`) | Yes, with `--pusher-client-events`, on a single server |
+| Presence cache channels (`presence-cache-`) | No. The subscription is refused with `pusher:subscription_error` |
 | Encrypted channels (`private-encrypted-`) | No |
 | User sign-in (`pusher:signin`), watchlists | No |
-| The API's read endpoints (`GET /apps/{id}/channels` and others) | No |
+| The API's other read endpoints (`GET /apps/{id}/channels` and `/channels/{channel}`) | No |
 | Webhooks | No |
 | More than one application per server | No |
 
-Presence channels and client events are what chat applications most often
-need beyond this list; they are planned.
+## Presence channels
+
+A presence channel is a private channel that also says who is on it. The
+application's backend signs the user into the subscription, as on Pusher:
+the signature covers `socket_id:channel:channel_data`, where `channel_data`
+is `{"user_id": "...", "user_info": {...}}`. Pusher's server libraries make
+it with `authorizeChannel(socketId, channel, {user_id, user_info})`, and
+Laravel's broadcasting routes do it for you.
+
+- A client that joins gets the channel's members with
+  `pusher_internal:subscription_succeeded`, itself included. The others get
+  `pusher_internal:member_added`, and `pusher_internal:member_removed` when
+  the user's last connection leaves the channel. A user on several
+  connections, several browser tabs say, is one member.
+- `user_id` is a string of 1 to 128 characters, or an integer, which is sent
+  back as text. `user_info` is optional and at most 1 KB of JSON.
+- A channel takes `--pusher-max-presence-members` users (100 by default),
+  and its member list must fit in `--max-payload-bytes` (64 KB by default),
+  as it travels in one frame. A further user gets
+  `pusher:subscription_error` of type `LimitError`; more connections of a
+  user already on the channel are always let in.
+- A connection may join `--pusher-presence-join-rate` presence channels per
+  second (10 by default); further joins get `LimitError`. Every join is
+  announced to the members, so this keeps a client that joins and leaves in
+  a loop from flooding them.
+- `GET /apps/{id}/channels/{channel}/users` lists the users, as
+  `{"users": [{"id": "..."}]}`, signed like the other API requests.
+- A member list is only right if no member event is missed, so presence
+  channels never skip events, whatever `--slow-consumer` says: they are not
+  conflated, and a client that falls further behind than the channel's
+  buffer is disconnected instead of missing events. `pusher-js` then
+  reconnects and gets a fresh list.
+
+## Client events
+
+With `--pusher-client-events`, a client can send an event straight to the
+other subscribers of a channel, as with `channel.trigger("client-typing",
+data)` in `pusher-js`. It is off by default, as on Pusher, where an
+application turns it on in its settings.
+
+- Only on private and presence channels, and only on one the client is
+  subscribed to; the name must start with `client-`.
+- The sender does not get its own event back. On a presence channel, the
+  event carries the sender's `user_id`, which `pusher-js` hands to the
+  callback as `metadata.user_id`.
+- A connection may send `--pusher-client-event-rate` events per second
+  (10 by default). Further ones are dropped and answered with
+  `pusher:error` code 4301.
+- A client event's data may be up to `--max-payload-bytes`, and the whole
+  frame up to 10 KB, as on Pusher. With client events on, a Pusher
+  connection's frames may be that large; without them, client frames are
+  limited to 4 KB. Set `--pusher-max-connections` when you turn them on.
+- Client events share the channel with the events your backend sends. A
+  client that sends many can push those out of the channel's buffer for
+  subscribers that are behind, and with `--slow-consumer conflate` take
+  their place for a subscriber that has several waiting. Turn client events
+  on where the subscribers of a private channel can be trusted that far.
+- Not on cache channels. A cache channel's cached event is the newest
+  event on the channel, and a client event would replace it.
+
+A refused client event is answered with `pusher:error` saying why, and the
+connection stays open.
 
 ## How it differs from Pusher
 
@@ -151,6 +217,13 @@ One difference: a request that sends an event to several channels, or a
 batch, is checked in full before anything is sent, but if the cluster's Redis
 goes away halfway through, the answer is 503 and the events already sent stay
 sent. Retrying the request can then deliver those twice.
+
+**Presence channels and client events are not shared between servers yet,**
+so a cluster refuses them rather than give each server's clients a
+different picture: a presence subscription gets `pusher:subscription_error`
+of type `UnsupportedChannel`, a client event gets `pusher:error`, and the
+users endpoint answers 501. Run a single server for applications that need
+them for now.
 
 ## Pusher and Tickcast channels are separate
 

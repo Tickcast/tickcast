@@ -1,12 +1,13 @@
-//! The part of Pusher's HTTP API that publishes: `POST /apps/{id}/events`
-//! and `POST /apps/{id}/batch_events`, with Pusher's request signing.
+//! The parts of Pusher's HTTP API that publish, `POST /apps/{id}/events` and
+//! `POST /apps/{id}/batch_events`, and that list a presence channel's users,
+//! `GET /apps/{id}/channels/{channel}/users`; with Pusher's request signing.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{FromRequestParts, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -15,7 +16,7 @@ use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{hex, is_cache, validate_channel, App};
+use super::{access, hex, is_cache, validate_channel, Access, App};
 use crate::auth::constant_time_eq;
 use crate::state::{AppState, Published};
 
@@ -43,6 +44,8 @@ pub(crate) enum ApiError {
     TooLarge(usize),
     #[error("{0}")]
     Unavailable(String),
+    #[error("{0}")]
+    Unsupported(&'static str),
 }
 
 impl IntoResponse for ApiError {
@@ -53,6 +56,7 @@ impl IntoResponse for ApiError {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         };
         (status, Json(json!({"error": self.to_string()}))).into_response()
     }
@@ -62,12 +66,13 @@ impl IntoResponse for ApiError {
 ///
 /// The signature is the secret's HMAC over the method, the path and the
 /// query parameters in key order. Those parameters name the key, a timestamp
-/// and the MD5 of the body, so the body is covered without being part of
-/// what is signed. As an extractor this runs before the body is read: a
-/// request that is not signed is refused without its body being buffered.
-/// What is left for the handler is [`Signed::covers`].
+/// and, for a `POST`, the MD5 of the body, so the body is covered without
+/// being part of what is signed. As an extractor this runs before the body
+/// is read: a request that is not signed is refused without its body being
+/// buffered. What is left for a `POST` handler is [`Signed::covers`].
 pub(crate) struct Signed {
-    body_md5: String,
+    /// `None` for a `GET`, which has no body.
+    body_md5: Option<String>,
 }
 
 impl FromRequestParts<Arc<AppState>> for Signed {
@@ -91,14 +96,14 @@ impl FromRequestParts<Arc<AppState>> for Signed {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since_epoch| since_epoch.as_secs());
-        verify(app, path, &query, now)
+        verify(app, (parts.method.as_str(), path), &query, now)
     }
 }
 
 impl Signed {
     /// Checks that `body` is the body the signature was made for.
     fn covers(&self, body: &[u8]) -> Result<(), ApiError> {
-        if hex(&Md5::digest(body)) == self.body_md5 {
+        if self.body_md5.as_deref() == Some(hex(&Md5::digest(body)).as_str()) {
             Ok(())
         } else {
             Err(ApiError::Unauthorized("body_md5 does not match the body"))
@@ -106,7 +111,12 @@ impl Signed {
     }
 }
 
-fn verify(app: &App, path: &str, query: &[(String, String)], now: u64) -> Result<Signed, ApiError> {
+fn verify(
+    app: &App,
+    (method, path): (&str, &str),
+    query: &[(String, String)],
+    now: u64,
+) -> Result<Signed, ApiError> {
     // Keys compare without case, as they are signed in lower case.
     let mut params: Vec<(String, &str)> = query
         .iter()
@@ -133,7 +143,11 @@ fn verify(app: &App, path: &str, query: &[(String, String)], now: u64) -> Result
     if now.abs_diff(timestamp) > TIMESTAMP_TOLERANCE_SECS {
         return Err(ApiError::Unauthorized("auth_timestamp is too far from now"));
     }
-    let body_md5 = param("body_md5").ok_or(ApiError::Unauthorized("missing body_md5"))?;
+    let body_md5 = param("body_md5");
+    // Only a request without a body may leave it out.
+    if !matches!(method, "GET" | "HEAD") && body_md5.is_none() {
+        return Err(ApiError::Unauthorized("missing body_md5"));
+    }
     let given = param("auth_signature").ok_or(ApiError::Unauthorized("missing auth_signature"))?;
 
     let signed: Vec<String> = params
@@ -141,13 +155,43 @@ fn verify(app: &App, path: &str, query: &[(String, String)], now: u64) -> Result
         .filter(|(key, _)| key != "auth_signature")
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
-    let expected = app.sign(&format!("POST\n{path}\n{}", signed.join("&")));
+    let expected = app.sign(&format!("{method}\n{path}\n{}", signed.join("&")));
     if !constant_time_eq(expected.as_bytes(), given.as_bytes()) {
         return Err(ApiError::Unauthorized("auth_signature does not match"));
     }
     Ok(Signed {
-        body_md5: body_md5.to_owned(),
+        body_md5: body_md5.map(str::to_owned),
     })
+}
+
+/// `GET /apps/{id}/channels/{channel}/users`: the users on a presence
+/// channel, as `{"users": [{"id": "..."}]}`.
+pub(crate) async fn users(
+    State(state): State<Arc<AppState>>,
+    _signed: Signed,
+    Path((_, channel)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(app) = state.pusher.as_ref() else {
+        return Err(ApiError::UnknownApp);
+    };
+    validate_channel(&channel).map_err(|why| ApiError::Invalid(format!("{channel}: {why}")))?;
+    if access(&channel) != Access::Presence {
+        return Err(ApiError::Invalid(format!(
+            "{channel}: only presence channels have users"
+        )));
+    }
+    if state.clustered() {
+        return Err(ApiError::Unsupported(
+            "presence channels are not supported in a cluster yet",
+        ));
+    }
+    let users: Vec<_> = app
+        .presence
+        .users(&app.hub_key(&channel))
+        .iter()
+        .map(|id| json!({"id": id}))
+        .collect();
+    Ok(Json(json!({"users": users})))
 }
 
 /// One event to publish, as the API takes it.
@@ -357,7 +401,13 @@ mod tests {
 
     #[test]
     fn pushers_documented_request_verifies_and_covers_its_body() {
-        let signed = verify(&app(), "/apps/3/events", &documented(), DOCUMENTED_AT).expect("valid");
+        let signed = verify(
+            &app(),
+            ("POST", "/apps/3/events"),
+            &documented(),
+            DOCUMENTED_AT,
+        )
+        .expect("valid");
 
         let body = br#"{"name":"foo","channels":["project-3"],"data":"{\"some\":\"data\"}"}"#;
         assert!(signed.covers(body).is_ok());
@@ -368,8 +418,16 @@ mod tests {
     fn anything_that_was_not_signed_is_refused() {
         let app = app();
         let refused = |path: &str, query: &[(String, String)], now: u64| {
-            verify(&app, path, query, now).is_err()
+            verify(&app, ("POST", path), query, now).is_err()
         };
+        // The same request with another method.
+        assert!(verify(
+            &app,
+            ("GET", "/apps/3/events"),
+            &documented(),
+            DOCUMENTED_AT
+        )
+        .is_err());
 
         // Another path, or the same request ten minutes and a second later.
         assert!(refused(
@@ -401,5 +459,38 @@ mod tests {
                 "{missing}"
             );
         }
+    }
+
+    #[test]
+    fn a_get_is_signed_without_a_body_and_covers_none() {
+        let app = app();
+        let path = "/apps/3/channels/presence-room/users";
+        let query = |signature: String| {
+            [
+                ("auth_key", "278d425bdf160c739803".to_owned()),
+                ("auth_timestamp", DOCUMENTED_AT.to_string()),
+                ("auth_version", "1.0".to_owned()),
+                ("auth_signature", signature),
+            ]
+            .map(|(key, value)| (key.to_owned(), value))
+            .to_vec()
+        };
+        let signature = app.sign(&format!(
+            "GET\n{path}\nauth_key=278d425bdf160c739803&auth_timestamp={DOCUMENTED_AT}&auth_version=1.0"
+        ));
+
+        let signed = verify(
+            &app,
+            ("GET", path),
+            &query(signature.clone()),
+            DOCUMENTED_AT,
+        )
+        .expect("valid");
+        assert!(
+            signed.covers(b"").is_err(),
+            "a GET signature covers no body"
+        );
+        // The same signature does not make a POST without body_md5 valid.
+        assert!(verify(&app, ("POST", path), &query(signature), DOCUMENTED_AT).is_err());
     }
 }

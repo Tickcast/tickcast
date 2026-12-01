@@ -23,6 +23,8 @@ tickcast-protocol.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+# Presence channels' member lists, locked one map shard at a time.
+dashmap.workspace = true
 futures-util.workspace = true
 # Pusher compatibility: HMAC-SHA256 signs subscriptions and API requests,
 # and API requests carry the MD5 of their body.

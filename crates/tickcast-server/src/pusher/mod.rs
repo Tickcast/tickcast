@@ -7,10 +7,12 @@
 //! that no Tickcast channel can have, so the two never meet.
 
 pub(crate) mod api;
+pub(crate) mod presence;
 pub(crate) mod socket;
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -29,6 +31,9 @@ pub(crate) const CLOSE_OVER_CAPACITY: u16 = 4100;
 
 /// Longest channel name Pusher accepts.
 const MAX_CHANNEL_LEN: usize = 164;
+/// The window `--pusher-client-event-rate` and
+/// `--pusher-presence-join-rate` count in.
+const RATE_WINDOW: Duration = Duration::from_secs(1);
 
 /// The frame of an application event on `channel`.
 pub(crate) fn frame(event: &str, channel: &str, data: &str) -> Frame {
@@ -51,6 +56,8 @@ pub(crate) struct App {
     /// every start, so an id from an earlier run is never taken for a
     /// connection of this one.
     instance: u32,
+    /// Who is on each presence channel.
+    pub(crate) presence: presence::Presence,
 }
 
 /// What a connection that speaks Pusher needs to remember.
@@ -61,6 +68,58 @@ pub(crate) struct Client {
     pub(crate) over_capacity: bool,
     /// Second half of the connection's socket id.
     pub(crate) socket: u64,
+    /// Start of the second the counts below are for.
+    pub(crate) window: Instant,
+    /// Client events sent in that second.
+    pub(crate) events: u32,
+    /// Presence channels joined in that second.
+    pub(crate) joins: u32,
+}
+
+/// What a Pusher connection may only do so many times per second.
+#[derive(Clone, Copy)]
+pub(crate) enum Limited {
+    ClientEvent,
+    PresenceJoin,
+}
+
+impl Client {
+    /// A new connection to the application with key `known_app`.
+    pub(crate) fn new(known_app: bool) -> Self {
+        Self {
+            known_app,
+            // Both are settled once the connection has its number.
+            over_capacity: false,
+            socket: 0,
+            window: Instant::now(),
+            events: 0,
+            joins: 0,
+        }
+    }
+
+    /// Counts one more `what`, if fewer than `rate` happened in the current
+    /// second; `false` if the connection has used them up. A rate of 0 is
+    /// no limit.
+    pub(crate) fn take(&mut self, what: Limited, rate: u32) -> bool {
+        if rate == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.window) >= RATE_WINDOW {
+            self.window = now;
+            self.events = 0;
+            self.joins = 0;
+        }
+        let count = match what {
+            Limited::ClientEvent => &mut self.events,
+            Limited::PresenceJoin => &mut self.joins,
+        };
+        if *count >= rate {
+            return false;
+        }
+        *count += 1;
+        true
+    }
 }
 
 /// How a channel's name says it may be subscribed to.
@@ -70,6 +129,9 @@ pub(crate) enum Access {
     Public,
     /// Holders of a signature from the application's backend.
     Private,
+    /// Like `Private`, and the signature also names the user, whom the
+    /// channel's other subscribers are told about.
+    Presence,
     /// A kind of channel this server does not offer; the text names it.
     Unsupported(&'static str),
 }
@@ -84,6 +146,7 @@ impl App {
             secret: config.pusher_app_secret.clone()?,
             instance: (ids.hash_one("instance") as u32).max(1),
             ids,
+            presence: presence::Presence::default(),
         })
     }
 
@@ -118,6 +181,13 @@ impl App {
     /// channel name or in a Pusher one, so the names cannot collide.
     pub(crate) fn hub_key(&self, channel: &str) -> String {
         format!("#{}#{channel}", self.id)
+    }
+
+    /// The Pusher channel a hub name made by [`App::hub_key`] stands for.
+    pub(crate) fn channel_of<'a>(&self, key: &'a str) -> Option<&'a str> {
+        key.strip_prefix('#')?
+            .strip_prefix(self.id.as_str())?
+            .strip_prefix('#')
     }
 
     /// Hex HMAC-SHA256 of `message` under the application secret, which is
@@ -160,8 +230,12 @@ pub(crate) fn validate_channel(name: &str) -> Result<(), &'static str> {
 pub(crate) fn access(channel: &str) -> Access {
     if channel.starts_with("private-encrypted-") {
         Access::Unsupported("encrypted channels are not supported")
+    } else if channel.starts_with("presence-cache-") {
+        // A cache channel's last event is the newest frame the hub holds for
+        // it, and member events would take its place.
+        Access::Unsupported("presence cache channels are not supported")
     } else if channel.starts_with("presence-") {
-        Access::Unsupported("presence channels are not supported")
+        Access::Presence
     } else if channel.starts_with("private-") {
         Access::Private
     } else {
@@ -266,11 +340,13 @@ mod tests {
     fn prefixes_decide_access_and_caching() {
         assert_eq!(access("news"), Access::Public);
         assert_eq!(access("private-chat"), Access::Private);
-        assert!(matches!(access("presence-room"), Access::Unsupported(_)));
-        assert!(matches!(
-            access("private-encrypted-x"),
-            Access::Unsupported(_)
-        ));
+        assert_eq!(access("presence-room"), Access::Presence);
+        for unsupported in ["private-encrypted-x", "presence-cache-room"] {
+            assert!(
+                matches!(access(unsupported), Access::Unsupported(_)),
+                "{unsupported}"
+            );
+        }
 
         assert!(is_cache("cache-odds"));
         assert!(is_cache("private-cache-odds"));
@@ -280,8 +356,12 @@ mod tests {
 
     #[test]
     fn hub_keys_cannot_be_tickcast_channel_names() {
-        let key = app().hub_key("my-channel");
+        let app = app();
+        let key = app.hub_key("my-channel");
         assert_eq!(key, "#3#my-channel");
         assert!(tickcast_protocol::validate_channel(&key).is_err());
+        assert_eq!(app.channel_of(&key), Some("my-channel"));
+        assert_eq!(app.channel_of("#30#my-channel"), None);
+        assert_eq!(app.channel_of("my-channel"), None);
     }
 }

@@ -53,6 +53,32 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Pusher presence channels. A presence subscription is signed for a user
+  (`channel_data`); the client gets the channel's members, and the others
+  get `pusher_internal:member_added` and `pusher_internal:member_removed`.
+  A user on several connections is one member. `--pusher-max-presence-members`
+  (default 100) limits the users on a channel, whose member list must also
+  fit in `--max-payload-bytes`; `--pusher-presence-join-rate` (default 10 per
+  second) limits how often a connection joins one; and
+  `GET /apps/{id}/channels/{channel}/users` lists them. Signed `GET`
+  requests to the API are accepted for it. Presence channels never skip an
+  event, whatever `--slow-consumer` says: a client too far behind is
+  disconnected and gets a fresh list when it reconnects.
+- Pusher client events, with `--pusher-client-events`: a client sends a
+  `client-` event to the other subscribers of a private or presence channel
+  it is on, with its `user_id` on a presence channel. Limited to
+  `--pusher-client-event-rate` per connection per second (default 10;
+  further events get error 4301) and to `--max-payload-bytes`; not on cache
+  channels.
+  With it on, Pusher connections may send frames of up to 10 KB.
+- Presence channels and client events are refused in a cluster until
+  servers share them; `presence-cache-` channels are refused.
+- Helm chart values `pusher.maxPresenceMembers`, `pusher.presenceJoinRate`,
+  `pusher.clientEvents` and `pusher.clientEventRate`. The chart refuses
+  Pusher with more than one replica unless `cluster.enabled` is set: Pusher
+  API events reached only one replica without it.
+- `Subscription::require_every_frame` in `tickcast-core`: a channel whose
+  subscribers must get every frame or be told they lagged.
 - Clustering. Servers given the same `--cluster-redis-url` share their
   channels through Redis: a message published to any of them is numbered
   once, in Redis, and delivered by all of them with the same sequence number

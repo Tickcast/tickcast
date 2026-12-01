@@ -1,7 +1,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -198,6 +198,9 @@ struct Channel<F> {
     log: RwLock<Log<F>>,
     /// Whom to wake after a publish. Lock order: `wakers` before `log`.
     wakers: Mutex<HashMap<ConnId, Arc<Notify>>>,
+    /// Set by [`Subscription::require_every_frame`]: no subscriber of the
+    /// channel skips a frame, whatever the slow-consumer policy.
+    every_frame: AtomicBool,
     stats: Arc<Stats>,
 }
 
@@ -244,6 +247,15 @@ impl<F> Subscription<F> {
     /// The channel's epoch; see [`Subscribed::epoch`].
     pub fn epoch(&self) -> u64 {
         self.channel.epoch.load(Ordering::Acquire)
+    }
+
+    /// Makes every subscriber of this channel, now and later, receive every
+    /// frame or nothing: [`Hub::drain`] never conflates on the channel, and
+    /// a subscriber that the channel no longer keeps frames for gets
+    /// [`DrainError::Lagged`] instead of a gap. For channels whose frames
+    /// only make sense together, such as a stream of changes to a list.
+    pub fn require_every_frame(&self) {
+        self.channel.every_frame.store(true, Ordering::Relaxed);
     }
 }
 
@@ -679,6 +691,7 @@ impl<F: Clone> Hub<F> {
                 subscription.epoch = log.epoch;
                 subscription.cursor = log.start - 1;
             }
+            let every_frame = channel.every_frame.load(Ordering::Relaxed);
             // `head + 1` when the channel keeps nothing at the moment.
             let oldest = log.oldest();
             let mut next = subscription.cursor + 1;
@@ -686,6 +699,10 @@ impl<F: Clone> Hub<F> {
                 // The channel no longer keeps what comes next for this reader.
                 let gone = oldest - next;
                 match self.config.slow_consumer {
+                    _ if every_frame => {
+                        self.stats.kicked.fetch_add(1, Ordering::Relaxed);
+                        return Err(DrainError::Lagged);
+                    }
                     SlowConsumerPolicy::Disconnect => {
                         self.stats.kicked.fetch_add(1, Ordering::Relaxed);
                         return Err(DrainError::Lagged);
@@ -695,7 +712,10 @@ impl<F: Clone> Hub<F> {
                 }
                 next = oldest;
             }
-            if self.config.slow_consumer == SlowConsumerPolicy::Conflate && next < log.head {
+            if self.config.slow_consumer == SlowConsumerPolicy::Conflate
+                && !every_frame
+                && next < log.head
+            {
                 conflated += log.head - next;
                 next = log.head;
             }
@@ -824,6 +844,7 @@ impl<F: Clone> Hub<F> {
                         closed: false,
                     }),
                     wakers: Mutex::new(HashMap::new()),
+                    every_frame: AtomicBool::new(false),
                     stats: self.stats.clone(),
                 })
             })
@@ -1087,6 +1108,49 @@ mod tests {
         assert_eq!(read_all(&hub, &mut subscription, 64), Ok(vec![6]));
         assert_eq!(hub.stats().conflated, 4);
         assert_eq!(hub.stats().dropped, 0);
+    }
+
+    #[test]
+    fn a_channel_that_needs_every_frame_is_never_skipped_under_any_policy() {
+        for policy in [
+            SlowConsumerPolicy::Drop,
+            SlowConsumerPolicy::Conflate,
+            SlowConsumerPolicy::Disconnect,
+        ] {
+            let hub = hub(small_buffer(policy));
+            let (mut reader, _) = join(&hub, "members");
+            let (mut late, _) = join(&hub, "members");
+            reader.require_every_frame();
+
+            // Several waiting, within the buffer: all of them, conflate or not.
+            hub.publish("members", |seq| seq);
+            hub.publish("members", |seq| seq);
+            assert_eq!(
+                read_all(&hub, &mut reader, 64),
+                Ok(vec![1, 2]),
+                "{policy:?}"
+            );
+
+            // Further behind than the buffer: no gap, the reader is told it lagged.
+            for _ in 0..5 {
+                hub.publish("members", |seq| seq);
+            }
+            assert_eq!(
+                read_all(&hub, &mut late, 64),
+                Err(DrainError::Lagged),
+                "{policy:?}: the flag holds for every subscriber of the channel"
+            );
+            assert_eq!(hub.stats().conflated + hub.stats().dropped, 0, "{policy:?}");
+        }
+
+        // Other channels keep the policy.
+        let hub = hub(small_buffer(SlowConsumerPolicy::Conflate));
+        let (members, _) = join(&hub, "members");
+        members.require_every_frame();
+        let (mut odds, _) = join(&hub, "odds");
+        hub.publish("odds", |seq| seq);
+        hub.publish("odds", |seq| seq);
+        assert_eq!(read_all(&hub, &mut odds, 64), Ok(vec![2]));
     }
 
     #[test]

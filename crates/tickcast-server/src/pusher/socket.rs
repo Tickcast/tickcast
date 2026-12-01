@@ -1,6 +1,7 @@
 //! The Pusher protocol over WebSocket: `GET /app/{key}` and the frames a
 //! Pusher client and this server exchange on it.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::extract::ws::WebSocketUpgrade;
@@ -8,15 +9,16 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-
-use std::sync::atomic::Ordering;
-
+use serde_json::value::RawValue;
 use tickcast_core::ConnId;
 
+use super::presence::{Joining, Limits, Refused as NotJoined};
 use super::{
-    access, is_cache, validate_channel, Access, App, Client, CLOSE_OVER_CAPACITY, CLOSE_UNKNOWN_APP,
+    access, is_cache, validate_channel, Access, App, Client, Limited, CLOSE_OVER_CAPACITY,
+    CLOSE_UNKNOWN_APP,
 };
 use crate::auth::constant_time_eq;
+use crate::state::Published;
 use crate::state::{AppState, Frame};
 use crate::ws::{self, Dialect, JoinError, Refusal, Refused, Session};
 
@@ -30,12 +32,7 @@ pub(crate) async fn upgrade(
     Path(key): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let client = Client {
-        known_app: state.pusher.as_ref().is_some_and(|app| app.key == key),
-        // Both are settled in `admit`, once the connection has its number.
-        over_capacity: false,
-        socket: 0,
-    };
+    let client = Client::new(state.pusher.as_ref().is_some_and(|app| app.key == key));
     ws::upgrade(ws, state, Dialect::Pusher(client))
 }
 
@@ -127,11 +124,32 @@ pub(crate) fn binary_refused() -> Frame {
     error(None, "binary frames are not supported")
 }
 
+/// Longest event name, as in the HTTP API.
+const MAX_EVENT_NAME_LEN: usize = 200;
+/// Room for the rest of a client event's frame around its data.
+const CLIENT_EVENT_ENVELOPE_BYTES: usize = 1024;
+/// Pusher's error code for a client event over the rate limit.
+const CLIENT_EVENT_RATE_LIMITED: u16 = 4301;
+
 #[derive(Deserialize)]
-struct Incoming {
+struct Incoming<'a> {
     event: String,
+    /// Where a client event says which channel it is for.
     #[serde(default)]
-    data: serde_json::Value,
+    channel: Option<String>,
+    #[serde(default, borrow)]
+    data: Option<&'a RawValue>,
+}
+
+/// `data` of `pusher:subscribe` and `pusher:unsubscribe`.
+#[derive(Deserialize)]
+struct Subscription {
+    channel: String,
+    #[serde(default)]
+    auth: Option<String>,
+    /// Presence channels only: the user, as signed by the backend.
+    #[serde(default)]
+    channel_data: Option<String>,
 }
 
 /// Handles one client text frame and returns the frames to send back.
@@ -139,41 +157,48 @@ pub(crate) fn handle(session: &mut Session, text: &str) -> Vec<Frame> {
     let Ok(incoming) = serde_json::from_str::<Incoming>(text) else {
         return vec![error(None, "unrecognised frame")];
     };
-    let channel = incoming.data.get("channel").and_then(|name| name.as_str());
+    let subscription = || {
+        incoming
+            .data
+            .and_then(|data| serde_json::from_str::<Subscription>(data.get()).ok())
+    };
     match incoming.event.as_str() {
         "pusher:ping" => vec![event("pusher:pong", None, "{}")],
         "pusher:pong" => Vec::new(),
-        "pusher:subscribe" => match channel {
-            Some(channel) => {
-                let auth = incoming.data.get("auth").and_then(|auth| auth.as_str());
-                subscribe(session, channel, auth)
-            }
+        "pusher:subscribe" => match subscription() {
+            Some(subscription) => subscribe(session, &subscription),
             None => vec![error(None, "subscribe needs a channel")],
         },
         "pusher:unsubscribe" => {
-            let state = session.state.clone();
             // A name that could not have been subscribed to is not looked up.
-            let channel = channel.filter(|name| validate_channel(name).is_ok());
-            if let (Some(app), Some(channel)) = (state.pusher.as_ref(), channel) {
-                session.leave(&app.hub_key(channel));
+            if let Some(subscription) =
+                subscription().filter(|sub| validate_channel(&sub.channel).is_ok())
+            {
+                unsubscribe(session, &subscription.channel);
             }
             Vec::new()
         }
         name if name.starts_with("client-") => {
-            vec![error(None, "client events are not supported")]
+            client_event(session, name, incoming.channel.as_deref(), incoming.data)
+                .err()
+                .into_iter()
+                .collect()
         }
         _ => vec![error(None, "unsupported event")],
     }
 }
 
-fn subscribe(session: &mut Session, channel: &str, auth: Option<&str>) -> Vec<Frame> {
+fn subscribe(session: &mut Session, request: &Subscription) -> Vec<Frame> {
     let state = session.state.clone();
     let Some(app) = state.pusher.as_ref() else {
         return Vec::new();
     };
+    let channel = request.channel.as_str();
     if let Err(invalid) = validate_channel(channel) {
         return vec![subscription_error(channel, "InvalidChannel", invalid, 400)];
     }
+    let auth = request.auth.as_deref();
+    let mut member = None;
     match access(channel) {
         Access::Public => {}
         Access::Private => {
@@ -182,21 +207,88 @@ fn subscribe(session: &mut Session, channel: &str, auth: Option<&str>) -> Vec<Fr
                 return vec![subscription_error(channel, "AuthError", message, 401)];
             }
         }
+        Access::Presence => {
+            if state.clustered() {
+                let why = "presence channels are not supported in a cluster yet";
+                return vec![subscription_error(channel, "UnsupportedChannel", why, 501)];
+            }
+            // Every join is announced to the members; joining and leaving in
+            // a loop must not be a way to flood them.
+            let rate = state.config.pusher_presence_join_rate;
+            if !session.is_subscribed(&app.hub_key(channel))
+                && !pusher_client(session)
+                    .is_some_and(|client| client.take(Limited::PresenceJoin, rate))
+            {
+                let message = "presence channels joined too often; try again in a second";
+                return vec![subscription_error(channel, "LimitError", message, 429)];
+            }
+            let Some(channel_data) = request.channel_data.as_deref() else {
+                let message = "a presence subscription needs channel_data";
+                return vec![subscription_error(channel, "AuthError", message, 401)];
+            };
+            // The signature covers the user, so a client cannot pose as another.
+            let signed = format!("{channel}:{channel_data}");
+            if !authorized(app, session, &signed, auth) {
+                let message = "the subscription's signature is missing or wrong";
+                return vec![subscription_error(channel, "AuthError", message, 401)];
+            }
+            match Joining::parse(channel_data) {
+                Ok(joining) => member = Some(joining),
+                Err(why) => {
+                    return vec![subscription_error(channel, "InvalidChannelData", why, 400)]
+                }
+            }
+        }
         Access::Unsupported(why) => {
             return vec![subscription_error(channel, "UnsupportedChannel", why, 501)];
         }
     }
 
     let budget = state.config.pusher_max_channels;
-    let joined = match session.join(&app.hub_key(channel), budget, None) {
+    let key = app.hub_key(channel);
+    let refused = |refused: JoinError| {
+        let message = match refused {
+            JoinError::TooManySubscriptions => "too many subscriptions on this connection",
+            JoinError::TooManyChannels => "server channel limit reached",
+        };
+        vec![subscription_error(channel, "LimitError", message, 429)]
+    };
+    if let Some(joining) = member {
+        let Some(socket) = pusher_client(session).map(|client| client.socket) else {
+            return Vec::new();
+        };
+        let limits = Limits {
+            members: state.config.pusher_max_presence_members,
+            list_bytes: state.config.max_payload_bytes,
+        };
+        let me = (session.conn, socket);
+        // The hub subscription is made under the channel's member lock, so
+        // the list and the member events that follow it fit together.
+        let joined = app
+            .presence
+            .join(&state.hub, (&key, channel), me, joining, limits, || {
+                session.join(&key, budget, None)?;
+                session.require_every_frame(&key);
+                Ok(())
+            });
+        return match joined {
+            Ok(list) => vec![list],
+            Err(NotJoined::Subscribe(error)) => refused(error),
+            Err(NotJoined::Full) => {
+                let message = "the presence channel has as many members as it may";
+                vec![subscription_error(channel, "LimitError", message, 429)]
+            }
+            Err(NotJoined::ListTooLarge) => {
+                session.leave(&key);
+                let message =
+                    "the presence channel's member list would be larger than --max-payload-bytes";
+                vec![subscription_error(channel, "LimitError", message, 429)]
+            }
+        };
+    }
+    let joined = match session.join(&key, budget, None) {
         Ok(joined) => joined,
-        Err(refused) => {
-            let message = match refused {
-                JoinError::TooManySubscriptions => "too many subscriptions on this connection",
-                JoinError::TooManyChannels => "server channel limit reached",
-            };
-            return vec![subscription_error(channel, "LimitError", message, 429)];
-        }
+        Err(error) => return refused(error),
     };
     let mut replies = vec![event(
         "pusher_internal:subscription_succeeded",
@@ -214,10 +306,155 @@ fn subscribe(session: &mut Session, channel: &str, auth: Option<&str>) -> Vec<Fr
     replies
 }
 
-/// Checks the signature a private channel needs: `key:signature`, where the
-/// signature is the application secret's HMAC of `socket_id:channel`. Only
-/// the application's backend can produce it, which is how it decides who
-/// may listen.
+/// Ends the subscription to `channel`, and the connection's membership if
+/// it is a presence channel.
+fn unsubscribe(session: &mut Session, channel: &str) {
+    let state = session.state.clone();
+    let Some(app) = state.pusher.as_ref() else {
+        return;
+    };
+    let key = app.hub_key(channel);
+    session.leave(&key);
+    if access(channel) == Access::Presence {
+        app.presence
+            .leave(&state.hub, (&key, channel), session.conn);
+    }
+}
+
+/// Takes a connection that is going away off the hub channel `key`'s
+/// members, if that is a presence channel.
+pub(crate) fn release(state: &AppState, conn: ConnId, key: &str) {
+    let Some(app) = state.pusher.as_ref() else {
+        return;
+    };
+    if let Some(channel) = app.channel_of(key) {
+        if access(channel) == Access::Presence {
+            app.presence.leave(&state.hub, (key, channel), conn);
+        }
+    }
+}
+
+/// An event a client sends to the other subscribers of a channel. It is
+/// sent on like an event from the API, but only on private and presence
+/// channels the client is subscribed to, never back to the client, and on a
+/// presence channel with the `user_id` of its sender. An `Err` is the
+/// `pusher:error` to answer with; the event is then dropped.
+fn client_event(
+    session: &mut Session,
+    name: &str,
+    channel: Option<&str>,
+    data: Option<&RawValue>,
+) -> Result<(), Frame> {
+    let state = session.state.clone();
+    let Some(app) = state.pusher.as_ref() else {
+        return Ok(());
+    };
+    if !state.config.pusher_client_events {
+        return Err(error(None, "client events are not enabled on this server"));
+    }
+    if state.clustered() {
+        return Err(error(
+            None,
+            "client events are not supported in a cluster yet",
+        ));
+    }
+    if name.len() > MAX_EVENT_NAME_LEN {
+        return Err(error(None, "an event name has at most 200 characters"));
+    }
+    let Some(channel) = channel.filter(|channel| validate_channel(channel).is_ok()) else {
+        return Err(error(None, "a client event needs a channel"));
+    };
+    let access = access(channel);
+    if !matches!(access, Access::Private | Access::Presence) {
+        return Err(error(
+            None,
+            "client events can only be sent on private and presence channels",
+        ));
+    }
+    // The hub keeps a cache channel's last event as its newest frame, which
+    // a client event would replace.
+    if is_cache(channel) {
+        return Err(error(
+            None,
+            "client events are not supported on cache channels",
+        ));
+    }
+
+    let key = app.hub_key(channel);
+    if !session.is_subscribed(&key) {
+        return Err(error(
+            None,
+            "a client event needs a subscription to its channel",
+        ));
+    }
+    let user_id = match access {
+        Access::Presence => app.presence.user_of(&key, session.conn),
+        _ => None,
+    };
+    // A string is sent on as that string; anything else as its JSON text,
+    // which is what Pusher's clients parse `data` back into.
+    let text = match data {
+        Some(raw) if raw.get().starts_with('"') => {
+            serde_json::from_str::<String>(raw.get()).unwrap_or_default()
+        }
+        Some(raw) => raw.get().to_owned(),
+        None => "null".to_owned(),
+    };
+    let frame = encode(&ClientEvent {
+        event: name,
+        channel,
+        data: &text,
+        user_id: user_id.as_deref(),
+    });
+    // The same limit as for events from the API, measured as it travels.
+    if frame.len() > state.config.max_payload_bytes + CLIENT_EVENT_ENVELOPE_BYTES {
+        return Err(error(
+            None,
+            "a client event's data may be at most --max-payload-bytes",
+        ));
+    }
+
+    let rate = state.config.pusher_client_event_rate;
+    let Some(client) = pusher_client(session) else {
+        return Ok(());
+    };
+    if !client.take(Limited::ClientEvent, rate) {
+        return Err(error(
+            Some(CLIENT_EVENT_RATE_LIMITED),
+            "client event rejected: more than --pusher-client-event-rate per second",
+        ));
+    }
+    let socket = client.socket;
+    state.hub.publish_transient(&key, |_| Published {
+        text: frame,
+        except: Some(socket),
+    });
+    Ok(())
+}
+
+/// The Pusher half of a connection's state.
+fn pusher_client(session: &mut Session) -> Option<&mut Client> {
+    match &mut session.dialect {
+        Dialect::Pusher(client) => Some(client),
+        Dialect::Native(_) => None,
+    }
+}
+
+/// A client event as it reaches the other subscribers.
+#[derive(Serialize)]
+struct ClientEvent<'a> {
+    event: &'a str,
+    channel: &'a str,
+    data: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<&'a str>,
+}
+
+/// Checks the signature a private or presence channel needs:
+/// `key:signature`, where the signature is the application secret's HMAC of
+/// `socket_id:channel`, followed for a presence channel by `:channel_data`.
+/// Only the application's backend can produce it, which is how it decides
+/// who may listen.
 fn authorized(app: &App, session: &Session, channel: &str, auth: Option<&str>) -> bool {
     let Some((key, signature)) = auth.and_then(|auth| auth.split_once(':')) else {
         return false;

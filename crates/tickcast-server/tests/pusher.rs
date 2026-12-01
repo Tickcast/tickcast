@@ -45,15 +45,21 @@ async fn start(args: &[&str]) -> TestServer {
 
 /// A server that answers for the Pusher application of these tests.
 async fn start_pusher() -> TestServer {
-    start(&[
+    start_pusher_with(&[]).await
+}
+
+/// The same, with more settings.
+async fn start_pusher_with(extra: &[&str]) -> TestServer {
+    let mut args = vec![
         "--pusher-app-id",
         APP_ID,
         "--pusher-app-key",
         APP_KEY,
         "--pusher-app-secret",
         APP_SECRET,
-    ])
-    .await
+    ];
+    args.extend_from_slice(extra);
+    start(&args).await
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -281,7 +287,7 @@ async fn what_is_not_supported_is_refused_with_a_reason() {
     let server = start_pusher().await;
     let (mut client, _) = connect(server.addr).await;
 
-    for channel in ["presence-room", "private-encrypted-vault"] {
+    for channel in ["presence-cache-room", "private-encrypted-vault"] {
         let answer = subscribe(&mut client, channel, None).await;
         assert_eq!(answer["event"], "pusher:subscription_error");
         assert_eq!(answer["data"]["type"], "UnsupportedChannel");
@@ -289,14 +295,18 @@ async fn what_is_not_supported_is_refused_with_a_reason() {
     let answer = subscribe(&mut client, "no spaces", None).await;
     assert_eq!(answer["data"]["type"], "InvalidChannel");
 
+    // Client events are off unless the server is started with them.
     send(
         &mut client,
-        json!({"event": "client-typing", "channel": "news", "data": {}}),
+        json!({"event": "client-typing", "channel": "private-chat", "data": {}}),
     )
     .await;
     let answer = next_frame(&mut client).await;
     assert_eq!(answer["event"], "pusher:error");
-    assert_eq!(answer["data"]["message"], "client events are not supported");
+    assert_eq!(
+        answer["data"]["message"],
+        "client events are not enabled on this server"
+    );
 
     // None of that closed the connection.
     expect_silence(&mut client).await;
@@ -705,4 +715,433 @@ async fn pusher_settings_go_together() {
             "{args:?}"
         );
     }
+}
+
+/// The `auth` a backend gives a client for a private channel.
+fn private_auth(socket_id: &str, channel: &str) -> Option<String> {
+    let signature = sign(APP_SECRET, &format!("{socket_id}:{channel}"));
+    Some(format!("{APP_KEY}:{signature}"))
+}
+
+/// Subscribes to a presence channel as `user_id`, with what a backend would
+/// sign for it, and returns the server's first answer.
+async fn join_presence(
+    client: &mut Client,
+    socket_id: &str,
+    channel: &str,
+    user_id: &str,
+) -> Value {
+    let channel_data =
+        json!({"user_id": user_id, "user_info": {"name": format!("user {user_id}")}}).to_string();
+    let signature = sign(APP_SECRET, &format!("{socket_id}:{channel}:{channel_data}"));
+    let data = json!({
+        "channel": channel,
+        "auth": format!("{APP_KEY}:{signature}"),
+        "channel_data": channel_data,
+    });
+    send(client, json!({"event": "pusher:subscribe", "data": data})).await;
+    next_frame(client).await
+}
+
+/// The `data` of a frame, which Pusher sends as JSON inside a string.
+fn data_of(frame: &Value) -> Value {
+    serde_json::from_str(frame["data"].as_str().expect("data is a string")).expect("data is JSON")
+}
+
+/// A `GET` to Pusher's HTTP API, signed like its server libraries do.
+async fn get(addr: SocketAddr, path: &str) -> (u16, Value) {
+    let query = format!(
+        "auth_key={APP_KEY}&auth_timestamp={}&auth_version=1.0",
+        now()
+    );
+    let signature = sign(APP_SECRET, &format!("GET\n{path}\n{query}"));
+    let response = reqwest::get(format!(
+        "http://{addr}{path}?{query}&auth_signature={signature}"
+    ))
+    .await
+    .expect("request completes");
+    let status = response.status().as_u16();
+    let body = response.text().await.expect("body");
+    (status, serde_json::from_str(&body).expect("body is JSON"))
+}
+
+async fn unsubscribe(client: &mut Client, channel: &str) {
+    send(
+        client,
+        json!({"event": "pusher:unsubscribe", "data": {"channel": channel}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn presence_channel_lists_its_members_and_tells_them_of_changes() {
+    let server = start_pusher().await;
+    let (mut alice, alice_socket) = connect(server.addr).await;
+    let answer = join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+    assert_eq!(answer["channel"], "presence-room");
+    assert_eq!(
+        data_of(&answer),
+        json!({"presence": {"ids": ["1"], "hash": {"1": {"name": "user 1"}}, "count": 1}})
+    );
+
+    let (mut bob, bob_socket) = connect(server.addr).await;
+    let answer = join_presence(&mut bob, &bob_socket, "presence-room", "2").await;
+    let members = data_of(&answer)["presence"].clone();
+    assert_eq!(members["count"], 2);
+    assert_eq!(members["hash"]["1"], json!({"name": "user 1"}));
+    assert_eq!(members["hash"]["2"], json!({"name": "user 2"}));
+    let added = next_frame(&mut alice).await;
+    assert_eq!(added["event"], "pusher_internal:member_added");
+    assert_eq!(added["channel"], "presence-room");
+    assert_eq!(
+        data_of(&added),
+        json!({"user_id": "2", "user_info": {"name": "user 2"}})
+    );
+    // Bob learns of himself from the list, not from an event.
+    expect_silence(&mut bob).await;
+
+    // Bob on a second connection is still one member, and leaving on it
+    // leaves him on the channel.
+    let (mut bob_again, bob_again_socket) = connect(server.addr).await;
+    let answer = join_presence(&mut bob_again, &bob_again_socket, "presence-room", "2").await;
+    assert_eq!(data_of(&answer)["presence"]["count"], 2);
+    unsubscribe(&mut bob_again, "presence-room").await;
+    expect_silence(&mut bob_again).await;
+    expect_silence(&mut alice).await;
+
+    // His last connection goes: the others are told.
+    drop(bob);
+    let removed = next_frame(&mut alice).await;
+    assert_eq!(removed["event"], "pusher_internal:member_removed");
+    assert_eq!(data_of(&removed), json!({"user_id": "2"}));
+
+    let path = format!("/apps/{APP_ID}/channels/presence-room/users");
+    assert_eq!(
+        get(server.addr, &path).await,
+        (200, json!({"users": [{"id": "1"}]}))
+    );
+}
+
+#[tokio::test]
+async fn presence_subscription_needs_a_signature_that_covers_its_user() {
+    let server = start_pusher().await;
+    let (mut client, socket_id) = connect(server.addr).await;
+    let channel_data = r#"{"user_id":"1"}"#;
+    let signed = |message: String| format!("{APP_KEY}:{}", sign(APP_SECRET, &message));
+    let for_user_1 = signed(format!("{socket_id}:presence-room:{channel_data}"));
+
+    for (auth, data) in [
+        (None, Some(channel_data)),
+        // What a private channel takes: it does not name the user.
+        (
+            Some(signed(format!("{socket_id}:presence-room"))),
+            Some(channel_data),
+        ),
+        // Signed for user 1, presented as user 2.
+        (Some(for_user_1.clone()), Some(r#"{"user_id":"2"}"#)),
+        (Some(for_user_1), None),
+    ] {
+        let mut request = json!({"channel": "presence-room"});
+        if let Some(auth) = auth {
+            request["auth"] = json!(auth);
+        }
+        if let Some(data) = data {
+            request["channel_data"] = json!(data);
+        }
+        send(
+            &mut client,
+            json!({"event": "pusher:subscribe", "data": request}),
+        )
+        .await;
+        let answer = next_frame(&mut client).await;
+        assert_eq!(answer["event"], "pusher:subscription_error", "{request}");
+        assert_eq!(answer["data"]["type"], "AuthError", "{request}");
+    }
+
+    // Correctly signed, but not a user.
+    let nobody = r#"{"name":"x"}"#;
+    let request = json!({
+        "channel": "presence-room",
+        "auth": signed(format!("{socket_id}:presence-room:{nobody}")),
+        "channel_data": nobody,
+    });
+    send(
+        &mut client,
+        json!({"event": "pusher:subscribe", "data": request}),
+    )
+    .await;
+    assert_eq!(
+        next_frame(&mut client).await["data"]["type"],
+        "InvalidChannelData"
+    );
+
+    let path = format!("/apps/{APP_ID}/channels/presence-room/users");
+    assert_eq!(get(server.addr, &path).await, (200, json!({"users": []})));
+}
+
+#[tokio::test]
+async fn presence_channel_takes_no_users_beyond_its_limit() {
+    let server = start_pusher_with(&["--pusher-max-presence-members", "1"]).await;
+    let (mut alice, alice_socket) = connect(server.addr).await;
+    let (mut bob, bob_socket) = connect(server.addr).await;
+    let answer = join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+
+    let answer = join_presence(&mut bob, &bob_socket, "presence-room", "2").await;
+    assert_eq!(answer["event"], "pusher:subscription_error");
+    assert_eq!(answer["data"]["type"], "LimitError");
+
+    // Alice on another connection is no new member.
+    let (mut alice_again, alice_again_socket) = connect(server.addr).await;
+    let answer = join_presence(&mut alice_again, &alice_again_socket, "presence-room", "1").await;
+    assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+
+    // Bob was not left subscribed.
+    trigger(server.addr, "presence-room", "news", json!(1)).await;
+    assert_eq!(next_frame(&mut alice).await["event"], "news");
+    expect_silence(&mut bob).await;
+}
+
+#[tokio::test]
+async fn users_api_answers_for_presence_channels_and_signed_requests_only() {
+    let server = start_pusher().await;
+    let (status, body) = get(server.addr, &format!("/apps/{APP_ID}/channels/news/users")).await;
+    assert_eq!(status, 400, "{body}");
+
+    let unsigned = reqwest::get(format!(
+        "http://{}/apps/{APP_ID}/channels/presence-room/users",
+        server.addr
+    ))
+    .await
+    .expect("request completes");
+    assert_eq!(unsigned.status(), 401);
+}
+
+#[tokio::test]
+async fn client_events_reach_the_other_subscribers_but_not_the_sender() {
+    let server = start_pusher_with(&["--pusher-client-events"]).await;
+    let (mut alice, alice_socket) = connect(server.addr).await;
+    let (mut bob, bob_socket) = connect(server.addr).await;
+    for (client, socket_id) in [(&mut alice, &alice_socket), (&mut bob, &bob_socket)] {
+        let answer = subscribe(
+            client,
+            "private-chat",
+            private_auth(socket_id, "private-chat"),
+        )
+        .await;
+        assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+    }
+
+    send(
+        &mut alice,
+        json!({"event": "client-typing", "channel": "private-chat", "data": {"typing": true}}),
+    )
+    .await;
+    assert_eq!(
+        next_frame(&mut bob).await,
+        json!({"event": "client-typing", "channel": "private-chat", "data": "{\"typing\":true}"})
+    );
+    expect_silence(&mut alice).await;
+
+    // Larger than any other frame a client sends, as long as Pusher allows.
+    let text = "x".repeat(8000);
+    send(
+        &mut alice,
+        json!({"event": "client-note", "channel": "private-chat", "data": text}),
+    )
+    .await;
+    let note = next_frame(&mut bob).await;
+    assert_eq!(note["data"], json!(text), "a string is sent on as it is");
+
+    // On a presence channel, the event says who sent it.
+    join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    join_presence(&mut bob, &bob_socket, "presence-room", "2").await;
+    assert_eq!(
+        next_frame(&mut alice).await["event"],
+        "pusher_internal:member_added"
+    );
+    send(
+        &mut bob,
+        json!({"event": "client-wave", "channel": "presence-room", "data": {}}),
+    )
+    .await;
+    assert_eq!(
+        next_frame(&mut alice).await,
+        json!({"event": "client-wave", "channel": "presence-room", "data": "{}", "user_id": "2"})
+    );
+}
+
+#[tokio::test]
+async fn client_events_go_only_where_they_are_allowed() {
+    let server = start_pusher_with(&["--pusher-client-events"]).await;
+    let (mut client, socket_id) = connect(server.addr).await;
+    subscribe(&mut client, "news", None).await;
+    let cached = "private-cache-odds";
+    let answer = subscribe(&mut client, cached, private_auth(&socket_id, cached)).await;
+    assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+    // A cache channel with no event yet says so.
+    assert_eq!(next_frame(&mut client).await["event"], "pusher:cache_miss");
+
+    for (event, refusal) in [
+        (
+            json!({"event": "client-x", "channel": "news", "data": {}}),
+            "client events can only be sent on private and presence channels",
+        ),
+        (
+            json!({"event": "client-x", "channel": "private-elsewhere", "data": {}}),
+            "a client event needs a subscription to its channel",
+        ),
+        (
+            json!({"event": "client-x", "channel": cached, "data": {}}),
+            "client events are not supported on cache channels",
+        ),
+        (
+            json!({"event": "client-x", "data": {}}),
+            "a client event needs a channel",
+        ),
+    ] {
+        send(&mut client, event.clone()).await;
+        let answer = next_frame(&mut client).await;
+        assert_eq!(answer["event"], "pusher:error", "{event}");
+        assert_eq!(answer["data"]["message"], refusal, "{event}");
+    }
+    expect_silence(&mut client).await;
+}
+
+#[tokio::test]
+async fn client_events_over_the_rate_are_refused_with_4301() {
+    let server =
+        start_pusher_with(&["--pusher-client-events", "--pusher-client-event-rate", "2"]).await;
+    let (mut alice, alice_socket) = connect(server.addr).await;
+    let (mut bob, bob_socket) = connect(server.addr).await;
+    for (client, socket_id) in [(&mut alice, &alice_socket), (&mut bob, &bob_socket)] {
+        subscribe(
+            client,
+            "private-chat",
+            private_auth(socket_id, "private-chat"),
+        )
+        .await;
+    }
+
+    for n in 0..3 {
+        send(
+            &mut alice,
+            json!({"event": "client-n", "channel": "private-chat", "data": n}),
+        )
+        .await;
+    }
+    let refused = next_frame(&mut alice).await;
+    assert_eq!(refused["event"], "pusher:error");
+    assert_eq!(refused["data"]["code"], 4301);
+
+    assert_eq!(next_frame(&mut bob).await["data"], "0");
+    assert_eq!(next_frame(&mut bob).await["data"], "1");
+    expect_silence(&mut bob).await;
+}
+
+#[tokio::test]
+async fn presence_members_see_every_change_even_when_the_server_conflates() {
+    let server = start_pusher_with(&["--slow-consumer", "conflate"]).await;
+    let (mut alice, alice_socket) = connect(server.addr).await;
+    join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    let (mut bob, bob_socket) = connect(server.addr).await;
+    join_presence(&mut bob, &bob_socket, "presence-room", "2").await;
+    assert_eq!(
+        data_of(&next_frame(&mut alice).await)["user_id"],
+        "2",
+        "Bob's arrival"
+    );
+
+    // Ten events published in one request land together; conflation would
+    // hand Alice the last alone. On a presence channel, where a skipped
+    // frame could be a member event, nothing is skipped.
+    let batch: Vec<Value> = (0..10)
+        .map(|n| json!({"name": "n", "channel": "presence-room", "data": n.to_string()}))
+        .collect();
+    let response = Request::new(
+        &format!("/apps/{APP_ID}/batch_events"),
+        json!({"batch": batch}),
+    )
+    .send(server.addr)
+    .await;
+    assert_eq!(response.status(), 200);
+    for n in 0..10 {
+        assert_eq!(next_frame(&mut alice).await["data"], n.to_string());
+    }
+
+    // Other channels are conflated as configured.
+    subscribe(&mut alice, "odds", None).await;
+    let batch: Vec<Value> = (0..10)
+        .map(|n| json!({"name": "n", "channel": "odds", "data": n.to_string()}))
+        .collect();
+    let response = Request::new(
+        &format!("/apps/{APP_ID}/batch_events"),
+        json!({"batch": batch}),
+    )
+    .send(server.addr)
+    .await;
+    assert_eq!(response.status(), 200);
+    let mut last = next_frame(&mut alice).await;
+    while last["data"] != "9" {
+        last = next_frame(&mut alice).await;
+    }
+}
+
+#[tokio::test]
+async fn joining_presence_channels_too_often_is_refused() {
+    let server = start_pusher_with(&["--pusher-presence-join-rate", "2"]).await;
+    let (mut client, socket_id) = connect(server.addr).await;
+    for _ in 0..2 {
+        let answer = join_presence(&mut client, &socket_id, "presence-room", "1").await;
+        assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+        unsubscribe(&mut client, "presence-room").await;
+    }
+    let answer = join_presence(&mut client, &socket_id, "presence-room", "1").await;
+    assert_eq!(answer["event"], "pusher:subscription_error");
+    assert_eq!(answer["data"]["type"], "LimitError");
+}
+
+#[tokio::test]
+async fn a_member_list_must_fit_in_the_payload_limit() {
+    let server = start_pusher_with(&["--max-payload-bytes", "200"]).await;
+    let (mut alice, alice_socket) = connect(server.addr).await;
+    let (mut bob, bob_socket) = connect(server.addr).await;
+    let answer = join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    assert_eq!(answer["event"], "pusher_internal:subscription_succeeded");
+
+    // With a long id, which the list holds three times, Bob would make it
+    // larger than 200 bytes.
+    let long_id = "b".repeat(100);
+    let answer = join_presence(&mut bob, &bob_socket, "presence-room", &long_id).await;
+    assert_eq!(answer["event"], "pusher:subscription_error");
+    assert_eq!(answer["data"]["type"], "LimitError");
+
+    // Nobody was told, and Bob was not left subscribed.
+    trigger(server.addr, "presence-room", "news", json!(1)).await;
+    assert_eq!(next_frame(&mut alice).await["event"], "news");
+    expect_silence(&mut bob).await;
+}
+
+#[tokio::test]
+async fn client_events_are_held_to_the_payload_limit() {
+    let server = start_pusher_with(&["--pusher-client-events", "--max-payload-bytes", "100"]).await;
+    let (mut client, socket_id) = connect(server.addr).await;
+    subscribe(
+        &mut client,
+        "private-chat",
+        private_auth(&socket_id, "private-chat"),
+    )
+    .await;
+    send(
+        &mut client,
+        json!({"event": "client-x", "channel": "private-chat", "data": "x".repeat(2000)}),
+    )
+    .await;
+    let answer = next_frame(&mut client).await;
+    assert_eq!(answer["event"], "pusher:error");
+    assert_eq!(
+        answer["data"]["message"],
+        "a client event's data may be at most --max-payload-bytes"
+    );
 }

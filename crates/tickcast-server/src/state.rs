@@ -94,6 +94,11 @@ impl AppState {
         true
     }
 
+    /// Whether this server shares its channels with others.
+    pub(crate) fn clustered(&self) -> bool {
+        self.config.cluster_redis_url.is_some()
+    }
+
     /// Publishes `data` to `channel` from the HTTP API: through the cluster
     /// when there is one, so that every server delivers it, and here
     /// otherwise. `subscribers` in the outcome counts this server's only.
