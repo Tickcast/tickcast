@@ -305,7 +305,7 @@ deploy/smoke.mjs   End-to-end check of a running server.
 - Delta compression for JSON payloads.
 - Clustering on sharded Redis Cluster, and Redis pub/sub publishing in a cluster.
 - Client SDKs for Swift and Kotlin.
-- Pusher webhooks and encrypted channels.
+- Pusher encrypted channels, and channel occupancy webhooks in a cluster.
 - Benchmarks on dedicated hardware with the load generator on its own machine.
 
 ## Support
