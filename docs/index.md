@@ -20,6 +20,9 @@ hero:
     - theme: alt
       text: GitHub
       link: https://github.com/Tickcast/tickcast
+    - theme: alt
+      text: Contact
+      link: mailto:ivankupach@gmail.com?subject=Tickcast
 
 features:
   - icon: 🪶
@@ -41,7 +44,7 @@ features:
   - icon: 🔌
     title: Pusher compatible
     details: Applications written with pusher-js, Laravel Echo or Pusher's server libraries change the host they point at and keep their code.
-    link: /pusher
+    link: /migrate-from-pusher
     linkText: Move from Pusher
   - icon: 🧩
     title: One binary, or a cluster
@@ -114,11 +117,20 @@ const pusher = new Pusher("my-key", {
 Public, private, presence and cache channels, client events and the events
 API work today; CI runs Pusher's own JavaScript libraries against the
 server, on its own or in a cluster.
-[What is covered](/pusher#what-is-covered).
+[What is covered](/pusher#what-is-covered), and
+[how to move a running application](/migrate-from-pusher) without dropping
+events.
 
 ## Open source
 
 Tickcast is Apache-2.0 licensed and developed in the open on
-[GitHub](https://github.com/Tickcast/tickcast). Running it for a live
-product, or weighing it against a hosted service? Open an
-[issue](https://github.com/Tickcast/tickcast/issues) and tell us what you need.
+[GitHub](https://github.com/Tickcast/tickcast). Bugs and feature requests go
+to [GitHub issues](https://github.com/Tickcast/tickcast/issues).
+
+## Talk to us
+
+Running it for a live product, moving off Pusher, or weighing it against a
+hosted service? Email
+[ivankupach@gmail.com](mailto:ivankupach@gmail.com?subject=Tickcast) with
+what you run and how many connections you expect. We help with migrations,
+production setups and support.
