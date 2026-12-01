@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures_util::SinkExt;
-use tickcast_core::{ConnId, HubError, Lagged, Subscription};
+use tickcast_core::{ConnId, HubError, Lagged, Resume, Subscription};
 use tokio::sync::Notify;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
 
@@ -304,11 +304,16 @@ pub(crate) enum JoinError {
 pub(crate) struct Joined {
     /// Sequence number of the channel's latest message.
     pub(crate) seq: u64,
-    /// The channel's retained last message. `None` if there is none, or if
-    /// the connection was subscribed already.
+    /// The epoch of the channel's sequence numbers.
+    pub(crate) epoch: u64,
+    /// The channel's retained last message. `None` if there is none, if the
+    /// connection was subscribed already, or if it resumed.
     pub(crate) last: Option<Frame>,
     /// Whether the connection was subscribed already.
     pub(crate) already: bool,
+    /// Whether the connection asked to resume and is being given exactly
+    /// what it missed.
+    pub(crate) recovered: bool,
 }
 
 /// Per-connection state: identity, protocol and current subscriptions.
@@ -383,22 +388,32 @@ impl Session {
     /// Subscribes the connection to the hub channel called `key`. Doing so
     /// again changes nothing: frames still waiting for the connection arrive
     /// as usual. A channel that does not exist yet is only created while the
-    /// server holds fewer than `max_channels`.
-    pub(crate) fn join(&mut self, key: &str, max_channels: usize) -> Result<Joined, JoinError> {
+    /// server holds fewer than `max_channels`. With `resume`, the
+    /// subscription picks up after the message named there, if the channel
+    /// still has everything since.
+    pub(crate) fn join(
+        &mut self,
+        key: &str,
+        max_channels: usize,
+        resume: Option<Resume>,
+    ) -> Result<Joined, JoinError> {
         if let Some(existing) = self.position(key) {
+            let subscription = &self.subscriptions[existing];
             return Ok(Joined {
-                seq: self.subscriptions[existing].head(),
+                seq: subscription.head(),
+                epoch: subscription.epoch(),
                 last: None,
                 already: true,
+                recovered: false,
             });
         }
         if self.subscriptions.len() >= self.state.config.max_subscriptions {
             return Err(JoinError::TooManySubscriptions);
         }
-        let subscribing = self
-            .state
-            .hub
-            .subscribe_within(key, self.conn, &self.wake, max_channels);
+        let subscribing =
+            self.state
+                .hub
+                .subscribe_within(key, self.conn, &self.wake, max_channels, resume);
         let (subscription, subscribed) = match subscribing {
             Ok(subscribed) => subscribed,
             Err(HubError::ChannelLimit) => return Err(JoinError::TooManyChannels),
@@ -406,8 +421,10 @@ impl Session {
             Err(HubError::AlreadySubscribed) => {
                 return Ok(Joined {
                     seq: 0,
+                    epoch: 0,
                     last: None,
                     already: true,
+                    recovered: false,
                 });
             }
         };
@@ -417,6 +434,8 @@ impl Session {
         // follows it through `collect`.
         Ok(Joined {
             seq: subscribed.seq,
+            epoch: subscribed.epoch,
+            recovered: subscribed.recovered,
             last: subscribed
                 .last
                 .filter(|published| !self.is_excluded_from(published))

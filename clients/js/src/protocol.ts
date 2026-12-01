@@ -14,14 +14,14 @@ export type ErrorCode =
 
 /** A frame the client sends. */
 export type ClientFrame =
-  | { op: "sub"; ch: string }
+  | { op: "sub"; ch: string; since?: number; epoch?: number }
   | { op: "unsub"; ch: string }
   | { op: "ping" };
 
 /** A frame the server sends. */
 export type ServerFrame =
   | { op: "hello"; sid: number; v: number; ping_interval_s: number }
-  | { op: "sub_ok"; ch: string; seq: number }
+  | { op: "sub_ok"; ch: string; seq: number; epoch?: number; recovered?: boolean }
   | { op: "unsub_ok"; ch: string }
   | { op: "msg"; ch: string; seq: number; data: unknown }
   | { op: "pong" }

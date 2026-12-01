@@ -62,7 +62,13 @@ All notable changes to this project are documented here. The format follows
   a message through it.
 - `deploy/smoke.mjs`, an end-to-end check of a running server, and
   `docs/deploy.md`, the deployment guide.
-
+- Recovery on reconnect. `sub` takes `since` and `epoch`; if the channel
+  still holds every message after `since`, `sub_ok` says `"recovered": true`
+  and those messages follow in order. `sub_ok` now always carries the
+  channel's `epoch`, which changes whenever its sequence numbers start over.
+  `--buffer-idle-channels` keeps the buffer of channels with no subscribers,
+  which a channel's only subscriber needs in order to recover. The JavaScript
+  client resumes by itself and reports `{ recovered }` in `onSubscribed`.
 - Pusher compatibility. With `--pusher-app-id`, `--pusher-app-key` and
   `--pusher-app-secret` the server speaks the Pusher Channels protocol at
   `/app/{key}` and accepts Pusher's HTTP API at `/apps/{id}/events` and

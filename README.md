@@ -124,6 +124,9 @@ strips the prefix to get the channel name.
   messages, is disconnected, or gets only the newest value, by your choice.
   A client that stops reading altogether is closed once the server has been
   unable to write to it for `--write-timeout-secs`.
+- **Recovery on reconnect.** A client that comes back says where it
+  stopped and gets exactly the messages it missed, as long as the channel
+  still holds them ([docs/protocol.md](docs/protocol.md#recovery)).
 - **Conflation.** With `--slow-consumer conflate`, a client that has several
   updates of a channel waiting gets the latest one only, which is what a
   price needs.
@@ -146,10 +149,10 @@ median of three runs. Method, full tables and caveats are in
 
 | | Tickcast | Centrifugo 6.10.3 | Sockudo 5.2.0 | Soketi 1.6.1 |
 |---|---|---|---|---|
-| Memory per idle connection | 2.8 KB | 35 KB (27 KB tuned) | 236 KB (133 KB tuned) | 3.6 KB |
-| 100 channels, 100,000 deliveries/s: p99 latency | 2.6 ms | 3.1 ms | 3.4 ms | 5.6 ms |
-| One channel, 10,000 subscribers, 200,000 deliveries/s: p99 | 60 ms | 144 ms | 2.0 s | 3.3 s |
-| The same at 800,000 deliveries/s: delivered, p99 | 100%, 69 ms | 100%, 1.1 s | 95%, 26 s | 91%, 38 s |
+| Memory per idle connection | 2.9 KB | 35 KB (27 KB tuned) | 236 KB (133 KB tuned) | 3.6 KB |
+| 100 channels, 100,000 deliveries/s: p99 latency | 2.1 ms | 3.1 ms | 3.4 ms | 5.6 ms |
+| One channel, 10,000 subscribers, 200,000 deliveries/s: p99 | 58 ms | 144 ms | 2.0 s | 3.3 s |
+| The same at 800,000 deliveries/s: delivered, p99 | 100%, 71 ms | 100%, 1.1 s | 95%, 26 s | 91%, 38 s |
 
 At lighter loads the four servers are within a millisecond or two of each
 other. Through its Pusher-compatible endpoints, the protocol Sockudo and
@@ -244,6 +247,7 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--pusher-max-channels` | `TICKCAST_PUSHER_MAX_CHANNELS` | `500000` | A Pusher subscription creates no new channel once the server holds this many |
 | `--channel-buffer` | `TICKCAST_CHANNEL_BUFFER` | `256` | Messages a channel keeps for subscribers that have not read them yet |
 | `--channel-buffer-secs` | `TICKCAST_CHANNEL_BUFFER_SECS` | `10` | Longest a channel keeps a message for subscribers that have not read it |
+| `--buffer-idle-channels` | `TICKCAST_BUFFER_IDLE_CHANNELS` | off | Keep the buffer of channels nobody is subscribed to, so a channel's only subscriber can recover after a reconnect; costs memory per channel |
 | `--slow-consumer` | `TICKCAST_SLOW_CONSUMER` | `drop` | For a subscriber that falls behind: `drop` the messages the channel no longer keeps, `disconnect` it, or `conflate` to the newest message |
 | `--write-timeout-secs` | `TICKCAST_WRITE_TIMEOUT_SECS` | `10` | Close a client that takes none of the data waiting for it in this time |
 | `--no-retain` | `TICKCAST_NO_RETAIN` | off | Do not keep the last message per channel |
@@ -276,7 +280,7 @@ deploy/smoke.mjs   End-to-end check of a running server.
 
 ## Roadmap
 
-- History and gap recovery on reconnect, using the per-channel `seq`.
+- Longer history: recovery beyond the channel buffer and across restarts.
 - Delta compression for JSON payloads.
 - Pusher presence channels and client events.
 - Multi-node clustering.

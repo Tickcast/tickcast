@@ -204,6 +204,95 @@ test("reports a gap of unknown size when the channel's numbering starts again", 
   assert.deepEqual(seen, [40, 2, 3]);
 });
 
+test("asks to resume on reconnect and reports no gap when the server recovers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const realtime = client({ minReconnectDelay: 100 });
+  const seen: number[] = [];
+  const gaps: Gap[] = [];
+  const confirmations: boolean[] = [];
+  realtime.subscribe("odds", {
+    onMessage: (message) => seen.push(message.seq),
+    onGap: (gap) => gaps.push(gap),
+    onSubscribed: ({ recovered }) => confirmations.push(recovered),
+  });
+  await settle();
+  FakeSocket.latest.hello();
+  assert.deepEqual(FakeSocket.latest.sent, [{ op: "sub", ch: "odds" }], "nothing to resume from yet");
+  FakeSocket.latest.receive({ op: "sub_ok", ch: "odds", seq: 0, epoch: 77 });
+  FakeSocket.latest.receive({ op: "msg", ch: "odds", seq: 1, data: null });
+
+  FakeSocket.latest.drop();
+  t.mock.timers.tick(100);
+  await settle();
+  FakeSocket.latest.hello();
+  assert.deepEqual(FakeSocket.latest.sent, [{ op: "sub", ch: "odds", since: 1, epoch: 77 }]);
+
+  // Three were published meanwhile and the server still has them all.
+  FakeSocket.latest.receive({ op: "sub_ok", ch: "odds", seq: 4, epoch: 77, recovered: true });
+  for (const seq of [2, 3, 4]) {
+    FakeSocket.latest.receive({ op: "msg", ch: "odds", seq, data: null });
+  }
+
+  assert.deepEqual(seen, [1, 2, 3, 4]);
+  assert.deepEqual(gaps, []);
+  assert.deepEqual(confirmations, [false, true]);
+});
+
+test("reports the gap when the server could not recover", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const realtime = client({ minReconnectDelay: 100 });
+  const seen: number[] = [];
+  const gaps: Gap[] = [];
+  realtime.subscribe("odds", { onMessage: (message) => seen.push(message.seq), onGap: (gap) => gaps.push(gap) });
+  await settle();
+  FakeSocket.latest.hello();
+  FakeSocket.latest.receive({ op: "sub_ok", ch: "odds", seq: 0, epoch: 77 });
+  FakeSocket.latest.receive({ op: "msg", ch: "odds", seq: 1, data: null });
+
+  FakeSocket.latest.drop();
+  t.mock.timers.tick(100);
+  await settle();
+  FakeSocket.latest.hello();
+  // Same run of numbers, but the channel no longer has 2 to 8: only the
+  // last value comes.
+  FakeSocket.latest.receive({ op: "sub_ok", ch: "odds", seq: 9, epoch: 77, recovered: false });
+  FakeSocket.latest.receive({ op: "msg", ch: "odds", seq: 9, data: null });
+
+  assert.deepEqual(seen, [1, 9]);
+  assert.deepEqual(gaps, [{ channel: "odds", missed: 7 }]);
+});
+
+test("reports a gap of unknown size when the channel's epoch changed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const realtime = client({ minReconnectDelay: 100 });
+  const seen: number[] = [];
+  const gaps: Gap[] = [];
+  realtime.subscribe("odds", { onMessage: (message) => seen.push(message.seq), onGap: (gap) => gaps.push(gap) });
+  await settle();
+  FakeSocket.latest.hello();
+  FakeSocket.latest.receive({ op: "sub_ok", ch: "odds", seq: 0, epoch: 77 });
+  FakeSocket.latest.receive({ op: "msg", ch: "odds", seq: 3, data: null });
+
+  // The server restarts and, this time, has counted past where the client
+  // was. Only the epoch shows that these are other numbers.
+  FakeSocket.latest.drop();
+  t.mock.timers.tick(100);
+  await settle();
+  FakeSocket.latest.hello();
+  FakeSocket.latest.receive({ op: "sub_ok", ch: "odds", seq: 8, epoch: 78, recovered: false });
+  FakeSocket.latest.receive({ op: "msg", ch: "odds", seq: 8, data: null });
+
+  assert.deepEqual(gaps, [{ channel: "odds", missed: undefined }]);
+  assert.deepEqual(seen, [3, 8]);
+
+  // The next reconnect resumes from the new numbers.
+  FakeSocket.latest.drop();
+  t.mock.timers.tick(100);
+  await settle();
+  FakeSocket.latest.hello();
+  assert.deepEqual(FakeSocket.latest.sent, [{ op: "sub", ch: "odds", since: 8, epoch: 78 }]);
+});
+
 test("asks for a fresh token on every connection", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   let issued = 0;
