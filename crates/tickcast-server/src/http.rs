@@ -37,6 +37,10 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
             .route(
                 "/apps/{app_id}/batch_events",
                 post(pusher::api::batch_events),
+            )
+            .route(
+                "/apps/{app_id}/channels/{channel}/users",
+                get(pusher::api::users),
             );
     }
     router

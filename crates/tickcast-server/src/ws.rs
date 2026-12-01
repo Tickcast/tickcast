@@ -26,10 +26,15 @@ use crate::{native, pusher};
 
 /// Client frames are tiny control messages; anything larger is abuse.
 const MAX_CLIENT_FRAME_BYTES: usize = 4096;
+/// Pusher clients may send events to each other when the server lets them,
+/// and Pusher takes messages of up to 10 KB.
+const MAX_PUSHER_CLIENT_EVENT_FRAME_BYTES: usize = 10 * 1024;
 /// Read buffer allocated for every connection. It is enough for a subscribe
 /// frame with a channel name of ordinary length; a larger frame grows it, to
-/// a little over `MAX_CLIENT_FRAME_BYTES` at most. At 4 KB it was close to
-/// half of an idle connection's memory.
+/// a little over the largest frame the connection may send at most:
+/// `MAX_CLIENT_FRAME_BYTES`, or `MAX_PUSHER_CLIENT_EVENT_FRAME_BYTES` for a
+/// Pusher connection with client events on. At 4 KB it was close to half of
+/// an idle connection's memory.
 const CLIENT_READ_BUFFER_BYTES: usize = 256;
 /// Outbound bytes buffered for a connection before they are written to its
 /// socket. A write that cannot empty the buffer is what the write timeout
@@ -93,11 +98,17 @@ pub(crate) fn upgrade(ws: WebSocketUpgrade, state: Arc<AppState>, dialect: Diale
     // discarded and the next message closes the connection.
     let write_buffer_limit =
         WRITE_BUFFER_BYTES + state.config.max_payload_bytes + FRAME_OVERHEAD_BYTES;
+    let max_client_frame = match dialect {
+        Dialect::Pusher(_) if state.config.pusher_client_events => {
+            MAX_PUSHER_CLIENT_EVENT_FRAME_BYTES
+        }
+        _ => MAX_CLIENT_FRAME_BYTES,
+    };
     ws.read_buffer_size(CLIENT_READ_BUFFER_BYTES)
         .write_buffer_size(WRITE_BUFFER_BYTES)
         .max_write_buffer_size(write_buffer_limit)
-        .max_message_size(MAX_CLIENT_FRAME_BYTES)
-        .max_frame_size(MAX_CLIENT_FRAME_BYTES)
+        .max_message_size(max_client_frame)
+        .max_frame_size(max_client_frame)
         .on_upgrade(move |socket| serve(socket, state, dialect))
 }
 
@@ -521,9 +532,27 @@ impl Session {
         }
     }
 
+    /// Whether the connection is subscribed to the hub channel called `key`.
+    pub(crate) fn is_subscribed(&self, key: &str) -> bool {
+        self.position(key).is_some()
+    }
+
+    /// Makes the hub channel called `key`, which the connection is subscribed
+    /// to, deliver every frame or disconnect a subscriber that fell behind;
+    /// see [`Subscription::require_every_frame`].
+    pub(crate) fn require_every_frame(&self, key: &str) {
+        if let Some(existing) = self.position(key) {
+            self.subscriptions[existing].require_every_frame();
+        }
+    }
+
     /// Drops every subscription held by this connection.
     fn release(&mut self) {
+        let pusher = matches!(self.dialect, Dialect::Pusher(_));
         for subscription in self.subscriptions.drain(..) {
+            if pusher {
+                pusher::socket::release(&self.state, self.conn, subscription.channel());
+            }
             self.state.hub.unsubscribe(subscription);
         }
         if let Dialect::Pusher(_) = self.dialect {

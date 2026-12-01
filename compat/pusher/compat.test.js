@@ -51,8 +51,10 @@ async function connect(options = {}) {
     disableStats: true,
     // What an application's auth endpoint does, using the server library.
     channelAuthorization: {
+      // A presence channel's signature also names the user.
       customHandler: ({ socketId, channelName }, callback) => {
-        callback(null, (options.backend ?? backend).authorizeChannel(socketId, channelName));
+        const user = channelName.startsWith("presence-") ? options.user : undefined;
+        callback(null, (options.backend ?? backend).authorizeChannel(socketId, channelName, user));
       },
     },
   });
@@ -100,6 +102,7 @@ before(async () => {
       app.key,
       "--pusher-app-secret",
       app.secret,
+      "--pusher-client-events",
     ],
     { stdio: "ignore" },
   );
@@ -229,4 +232,56 @@ test("a client with an unknown key is told so and does not connect", options, as
   await until(() => errors.length > 0, "the client reports an error");
   assert.equal(errors[0].data?.code ?? errors[0].error?.data?.code, 4001);
   assert.notEqual(client.connection.state, "connected");
+});
+
+test("a presence channel shows who is there, who arrives and who leaves", options, async () => {
+  const alice = await connect({ user: { user_id: "alice", user_info: { name: "Alice" } } });
+  const atAlice = await subscribe(alice, "presence-lobby");
+  assert.equal(atAlice.members.count, 1);
+  assert.deepEqual(atAlice.members.me, { id: "alice", info: { name: "Alice" } });
+  const arrived = collect(atAlice, "pusher:member_added");
+  const left = collect(atAlice, "pusher:member_removed");
+
+  // Laravel signs numeric ids; they come back as text.
+  const bob = await connect({ user: { user_id: 7, user_info: { name: "Bob" } } });
+  const atBob = await subscribe(bob, "presence-lobby");
+  assert.equal(atBob.members.count, 2);
+  assert.deepEqual(atBob.members.get("alice"), { id: "alice", info: { name: "Alice" } });
+
+  await until(() => arrived.length === 1, "Alice hears Bob arrive");
+  assert.deepEqual(arrived[0], { id: "7", info: { name: "Bob" } });
+
+  const response = await backend.get({ path: "/channels/presence-lobby/users" });
+  const { users } = await response.json();
+  assert.deepEqual(users.map((user) => user.id).sort(), ["7", "alice"]);
+
+  bob.disconnect();
+  await until(() => left.length === 1, "Alice hears Bob leave");
+  assert.equal(left[0].id, "7");
+  assert.equal(atAlice.members.count, 1);
+});
+
+test("client events reach the other clients on the channel, with the sender on a presence channel", options, async () => {
+  const alice = await connect({ user: { user_id: "alice" } });
+  const bob = await connect({ user: { user_id: "bob" } });
+  const atAlice = await subscribe(alice, "private-room-1");
+  const atBob = await subscribe(bob, "private-room-1");
+  const toAlice = collect(atAlice, "client-typing");
+  const toBob = collect(atBob, "client-typing");
+
+  assert.equal(atAlice.trigger("client-typing", { typing: true }), true);
+  await until(() => toBob.length === 1, "Bob gets Alice's event");
+  assert.deepEqual(toBob[0], { typing: true });
+  // Sent after it: once Alice has Bob's, she would have had her own.
+  atBob.trigger("client-typing", { typing: false });
+  await until(() => toAlice.length === 1, "Alice gets Bob's event");
+  assert.deepEqual(toAlice, [{ typing: false }]);
+
+  const lobbyAlice = await subscribe(alice, "presence-room-1");
+  const lobbyBob = await subscribe(bob, "presence-room-1");
+  const senders = [];
+  lobbyBob.bind("client-wave", (data, metadata) => senders.push(metadata?.user_id));
+  lobbyAlice.trigger("client-wave", {});
+  await until(() => senders.length === 1, "Bob gets the wave");
+  assert.deepEqual(senders, ["alice"]);
 });

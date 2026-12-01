@@ -215,8 +215,9 @@ realtime.subscribe("scores", (message) => console.log(message.data));
 **Pusher's libraries.** Start the server with `--pusher-app-id`,
 `--pusher-app-key` and `--pusher-app-secret`, and `pusher-js`, Laravel Echo
 and Pusher's server libraries connect to it as they do to Pusher. Public,
-private and cache channels and the events API are covered; presence channels
-and client events are not yet. [docs/pusher.md](docs/pusher.md) has the
+private, presence and cache channels, client events and the events API are
+covered; presence channels and client events work on a single server for
+now, not yet in a cluster. [docs/pusher.md](docs/pusher.md) has the
 details, including what to set before exposing it, since Pusher clients
 connect without a token. CI runs Pusher's own libraries against the server.
 
@@ -255,6 +256,10 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--pusher-app-secret` | `TICKCAST_PUSHER_APP_SECRET` | none | Secret that signs Pusher API requests and private channels |
 | `--pusher-max-connections` | `TICKCAST_PUSHER_MAX_CONNECTIONS` | `0` | Pusher clients connected at once; `0` is no limit of their own |
 | `--pusher-max-channels` | `TICKCAST_PUSHER_MAX_CHANNELS` | `500000` | A Pusher subscription creates no new channel once the server holds this many |
+| `--pusher-max-presence-members` | `TICKCAST_PUSHER_MAX_PRESENCE_MEMBERS` | `100` | Users on one presence channel |
+| `--pusher-presence-join-rate` | `TICKCAST_PUSHER_PRESENCE_JOIN_RATE` | `10` | Presence channels one connection may join per second; `0` is no limit |
+| `--pusher-client-events` | `TICKCAST_PUSHER_CLIENT_EVENTS` | off | Let Pusher clients send `client-` events to each other on private and presence channels |
+| `--pusher-client-event-rate` | `TICKCAST_PUSHER_CLIENT_EVENT_RATE` | `10` | Client events one connection may send per second; `0` is no limit |
 | `--channel-buffer` | `TICKCAST_CHANNEL_BUFFER` | `256` | Messages a channel keeps for subscribers that have not read them yet |
 | `--channel-buffer-secs` | `TICKCAST_CHANNEL_BUFFER_SECS` | `10` | Longest a channel keeps a message for subscribers that have not read it |
 | `--buffer-idle-channels` | `TICKCAST_BUFFER_IDLE_CHANNELS` | off | Keep the buffer of channels nobody is subscribed to, so a channel's only subscriber can recover after a reconnect; costs memory per channel |
@@ -294,7 +299,7 @@ deploy/smoke.mjs   End-to-end check of a running server.
 
 - Longer history: recovery beyond the channel buffer and across restarts.
 - Delta compression for JSON payloads.
-- Pusher presence channels and client events.
+- Pusher presence channels and client events in a cluster.
 - Clustering on sharded Redis Cluster, and Redis pub/sub publishing in a cluster.
 - Client SDKs for Swift and Kotlin.
 - Benchmarks on dedicated hardware with the load generator on its own machine.

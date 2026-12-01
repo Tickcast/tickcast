@@ -56,6 +56,14 @@ pusher:
   appSecret: ""
   maxConnections: 0
   maxChannels: 500000
+  # Presence channels and client events need a single replica for now; a
+  # cluster refuses them.
+  maxPresenceMembers: 100
+  presenceJoinRate: 10
+  # Let clients send `client-` events to each other on private and presence
+  # channels. Set maxConnections too: these clients need no token.
+  clientEvents: false
+  clientEventRate: 10
 
 # Any other setting, by its environment variable. `tickcast --help` and the
 # README list them all.

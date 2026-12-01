@@ -111,9 +111,10 @@ const pusher = new Pusher("my-key", {
 });
 ```
 
-Public, private and cache channels and the events API work today; CI runs
-Pusher's own JavaScript libraries against the server. Presence channels and
-client events are not covered yet. [What is covered](/pusher#what-is-covered).
+Public, private, presence and cache channels, client events and the events
+API work today; CI runs Pusher's own JavaScript libraries against the
+server. Presence channels and client events need a single server for now.
+[What is covered](/pusher#what-is-covered).
 
 ## Open source
 

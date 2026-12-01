@@ -682,3 +682,81 @@ async fn servers_of_another_pusher_application_ignore_its_events() {
     assert_eq!(next_json(&mut mine).await["event"], "message");
     client_ping(&mut foreign).await;
 }
+
+#[tokio::test]
+async fn a_cluster_refuses_presence_channels_and_client_events_it_cannot_share_yet() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let server = start(
+        &prefix,
+        &[
+            "--pusher-app-id",
+            "app-id",
+            "--pusher-app-key",
+            "app-key",
+            "--pusher-app-secret",
+            "app-secret",
+            "--pusher-client-events",
+        ],
+    )
+    .await;
+    let (mut client, _) = connect_async(format!("ws://{}/app/app-key?protocol=7", server.addr))
+        .await
+        .expect("websocket connects");
+    assert_eq!(
+        next_json(&mut client).await["event"],
+        "pusher:connection_established"
+    );
+
+    let subscribe = json!({
+        "event": "pusher:subscribe",
+        "data": {"channel": "presence-room", "auth": "app-key:x", "channel_data": "{\"user_id\":\"1\"}"},
+    });
+    client
+        .send(Message::text(subscribe.to_string()))
+        .await
+        .expect("subscribe is sent");
+    let answer = next_json(&mut client).await;
+    assert_eq!(answer["event"], "pusher:subscription_error");
+    assert_eq!(answer["data"]["type"], "UnsupportedChannel");
+
+    let event = json!({"event": "client-typing", "channel": "private-chat", "data": {}});
+    client
+        .send(Message::text(event.to_string()))
+        .await
+        .expect("client event is sent");
+    let answer = next_json(&mut client).await;
+    assert_eq!(answer["event"], "pusher:error");
+    assert_eq!(
+        answer["data"]["message"],
+        "client events are not supported in a cluster yet"
+    );
+
+    // Nor does it answer for presence channels' users.
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let path = "/apps/app-id/channels/presence-room/users";
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after epoch")
+        .as_secs();
+    let query = format!("auth_key=app-key&auth_timestamp={timestamp}&auth_version=1.0");
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"app-secret").expect("any key length works");
+    mac.update(format!("GET\n{path}\n{query}").as_bytes());
+    let signature: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let response = reqwest::get(format!(
+        "http://{}{path}?{query}&auth_signature={signature}",
+        server.addr
+    ))
+    .await
+    .expect("request completes");
+    assert_eq!(response.status(), 501);
+}

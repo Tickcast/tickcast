@@ -53,6 +53,33 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_PUSHER_MAX_CHANNELS", default_value_t = 500_000)]
     pub pusher_max_channels: usize,
 
+    /// Most users on one presence channel. A user on several connections
+    /// counts once. Pusher's limit is 100 as well.
+    #[arg(
+        long,
+        env = "TICKCAST_PUSHER_MAX_PRESENCE_MEMBERS",
+        default_value_t = 100
+    )]
+    pub pusher_max_presence_members: usize,
+
+    /// Presence channels one connection may join per second; more are
+    /// refused. Every join is announced to the channel's members, so without
+    /// a limit a client joining and leaving in a loop floods them. 0 means
+    /// no limit.
+    #[arg(long, env = "TICKCAST_PUSHER_PRESENCE_JOIN_RATE", default_value_t = 10)]
+    pub pusher_presence_join_rate: u32,
+
+    /// Let Pusher clients send events (`client-...`) to the other subscribers
+    /// of a private or presence channel they are subscribed to. Off, as on
+    /// Pusher until an application turns it on.
+    #[arg(long, env = "TICKCAST_PUSHER_CLIENT_EVENTS")]
+    pub pusher_client_events: bool,
+
+    /// Client events one connection may send per second; more are refused
+    /// with error 4301. 0 means no limit. Pusher's limit is 10.
+    #[arg(long, env = "TICKCAST_PUSHER_CLIENT_EVENT_RATE", default_value_t = 10)]
+    pub pusher_client_event_rate: u32,
+
     /// Redis URL to ingest messages from, for example redis://127.0.0.1:6379.
     #[arg(long, env = "TICKCAST_REDIS_URL", hide_env_values = true)]
     pub redis_url: Option<String>,
@@ -213,6 +240,10 @@ impl Config {
         anyhow::ensure!(
             pusher.iter().all(|setting| setting.as_deref() != Some("")),
             "the --pusher-app-* settings must not be empty"
+        );
+        anyhow::ensure!(
+            self.pusher_max_presence_members > 0,
+            "--pusher-max-presence-members must be at least 1"
         );
         anyhow::ensure!(
             self.channel_buffer > 0,

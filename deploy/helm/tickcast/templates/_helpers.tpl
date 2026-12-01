@@ -68,5 +68,9 @@ open by accident, with a message saying what to change.
 {{- if and (not .Values.pusher.appSecret) (not .Values.auth.existingSecret) }}
 {{- fail "pusher.enabled needs pusher.appSecret, or pusher-app-secret in auth.existingSecret" }}
 {{- end }}
+{{- /* Pusher's API publishes to the replica it reaches, and presence lists live in each replica. */}}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.cluster.enabled) }}
+{{- fail "pusher.enabled with replicaCount above 1 needs cluster.enabled: without it, an event sent through Pusher's API reaches only the replica that received it" }}
+{{- end }}
 {{- end }}
 {{- end }}

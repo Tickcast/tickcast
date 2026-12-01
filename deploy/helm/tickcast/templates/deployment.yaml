@@ -107,6 +107,14 @@ spec:
               value: {{ .Values.pusher.maxConnections | int64 | quote }}
             - name: TICKCAST_PUSHER_MAX_CHANNELS
               value: {{ .Values.pusher.maxChannels | int64 | quote }}
+            - name: TICKCAST_PUSHER_MAX_PRESENCE_MEMBERS
+              value: {{ .Values.pusher.maxPresenceMembers | int64 | quote }}
+            - name: TICKCAST_PUSHER_PRESENCE_JOIN_RATE
+              value: {{ .Values.pusher.presenceJoinRate | int64 | quote }}
+            - name: TICKCAST_PUSHER_CLIENT_EVENTS
+              value: {{ .Values.pusher.clientEvents | quote }}
+            - name: TICKCAST_PUSHER_CLIENT_EVENT_RATE
+              value: {{ .Values.pusher.clientEventRate | int64 | quote }}
             {{- end }}
             {{- range $name, $value := .Values.env }}
             - name: {{ $name }}
