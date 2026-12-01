@@ -67,13 +67,14 @@ const pusher = new Pusher("my-key", {
   wssPort: 443,
   forceTLS: true,
   enabledTransports: ["ws", "wss"],
-  disableStats: true,
 });
 
 pusher.subscribe("scores").bind("goal", (data) => console.log(data));
 ```
 
-Laravel Echo takes the same options under `broadcaster: "pusher"`.
+Laravel Echo takes the same options under `broadcaster: "pusher"`. To move a running
+application without dropping events, follow
+[Migrate from Pusher](migrate-from-pusher.md).
 
 ## Point a server at it
 
