@@ -47,7 +47,7 @@ With Docker Compose:
 ```yaml
 services:
   tickcast:
-    image: ghcr.io/tickcast/tickcast:0.3
+    image: ghcr.io/tickcast/tickcast:0.4
     ports:
       - "8080:8080"
     ulimits:

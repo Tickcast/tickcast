@@ -9,7 +9,7 @@ get right in production.
 Every release publishes an image for `linux/amd64` and `linux/arm64`:
 
 ```sh
-VERSION=0.3.0   # a release from https://github.com/Tickcast/tickcast/releases
+VERSION=0.4.0   # a release from https://github.com/Tickcast/tickcast/releases
 docker pull ghcr.io/tickcast/tickcast:$VERSION
 ```
 

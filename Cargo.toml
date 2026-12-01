@@ -3,15 +3,15 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/Tickcast/tickcast"
 authors = ["Ivan Kupach"]
 
 [workspace.dependencies]
-tickcast-core = { path = "crates/tickcast-core", version = "0.3.0" }
-tickcast-protocol = { path = "crates/tickcast-protocol", version = "0.3.0" }
+tickcast-core = { path = "crates/tickcast-core", version = "0.4.0" }
+tickcast-protocol = { path = "crates/tickcast-protocol", version = "0.4.0" }
 
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }

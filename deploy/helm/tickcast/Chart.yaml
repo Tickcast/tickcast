@@ -6,7 +6,7 @@ type: application
 version: 0.4.0
 # The Tickcast release whose image the chart runs by default. The release
 # process keeps it equal to the version in Cargo.toml.
-appVersion: "0.3.0"
+appVersion: "0.4.0"
 home: https://github.com/Tickcast/tickcast
 sources:
   - https://github.com/Tickcast/tickcast

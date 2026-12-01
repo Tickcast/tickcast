@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+Pusher webhooks, on one server and in a cluster, so an application that
+uses Pusher's webhooks moves without changing its endpoint; and a guide to
+moving a running application from Pusher.
+
 ### Added
 
 - Pusher webhooks, with `--pusher-webhook-url`: `channel_occupied`,
@@ -16,8 +22,9 @@ All notable changes to this project are documented here. The format follows
   (`--pusher-webhook-delay-ms`), and a return within that time sends
   nothing. Failed requests are retried for 5 minutes; events beyond
   `--pusher-webhook-backlog` (10,000) or 32 MB are dropped, and the kinds
-  any client can cause by subscribing take at most half of it. `--pusher-webhook-events`
-  picks the events and `--pusher-webhook-batch` sends up to 100 per request.
+  any client can cause by subscribing take at most half of it.
+  `--pusher-webhook-events` picks the events and `--pusher-webhook-batch`
+  sends up to 100 per request.
   In a cluster each event is sent once, by the server whose record in
   Redis changed the member list or made a channel occupied or empty; a
   server that takes a stopped one's connections off reports what leaves
@@ -32,6 +39,14 @@ All notable changes to this project are documented here. The format follows
 
 - The release binary is about 7 MB instead of 5 MB: webhooks need an HTTP
   client with TLS.
+
+### Fixed
+
+- In a cluster, a server wrongly taken for dead, and cleaned up after by
+  another, could stay missing from Redis's presence members when its first
+  write after coming back was a presence join: that write hid the loss from
+  its next heartbeat, which would have put the members back. It now starts
+  the resync itself.
 
 ## [0.3.0] - 2026-12-01
 
@@ -244,7 +259,8 @@ First release, published under the name Fanout.
 - Graceful shutdown on SIGINT and SIGTERM.
 - `tickcast-bench` load generator.
 
-[Unreleased]: https://github.com/Tickcast/tickcast/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Tickcast/tickcast/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Tickcast/tickcast/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Tickcast/tickcast/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Tickcast/tickcast/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Tickcast/tickcast/releases/tag/v0.1.0

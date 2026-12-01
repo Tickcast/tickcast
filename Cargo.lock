@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "tickcast-bench"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "tickcast-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "dashmap",
  "thiserror",
@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "tickcast-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "tickcast-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
