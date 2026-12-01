@@ -62,6 +62,18 @@ pusher:
   # channels. Set maxConnections too: these clients need no token.
   clientEvents: false
   clientEventRate: 10
+  # Webhooks to the application's backend, as Pusher sends them.
+  webhook:
+    enabled: false
+    # Kept in the Secret, as it may carry a token. Or `pusher-webhook-url`
+    # in `auth.existingSecret`.
+    url: ""
+    # Empty: every kind the server can send. In a cluster, channel_occupied
+    # and channel_vacated are not available.
+    events: []
+    #  - member_added
+    #  - member_removed
+    batch: false
 
 # Any other setting, by its environment variable. `tickcast --help` and the
 # README list them all.

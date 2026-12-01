@@ -80,6 +80,42 @@ pub struct Config {
     #[arg(long, env = "TICKCAST_PUSHER_CLIENT_EVENT_RATE", default_value_t = 10)]
     pub pusher_client_event_rate: u32,
 
+    /// URL that receives Pusher webhooks: POST requests signed with the
+    /// application secret, as Pusher sends them. http:// or https://.
+    #[arg(long, env = "TICKCAST_PUSHER_WEBHOOK_URL", hide_env_values = true)]
+    pub pusher_webhook_url: Option<String>,
+
+    /// Webhook events to send, comma-separated. By default every kind this
+    /// server can send: all of them, or in a cluster all but
+    /// channel_occupied and channel_vacated.
+    #[arg(
+        long,
+        env = "TICKCAST_PUSHER_WEBHOOK_EVENTS",
+        value_enum,
+        value_delimiter = ','
+    )]
+    pub pusher_webhook_events: Vec<WebhookEvent>,
+
+    /// Send up to 100 webhook events in one request, as Pusher's batch
+    /// webhooks do. Off: one event per request.
+    #[arg(long, env = "TICKCAST_PUSHER_WEBHOOK_BATCH")]
+    pub pusher_webhook_batch: bool,
+
+    /// Webhook events that may wait to be sent. Further ones are dropped and
+    /// counted while the receiver is slow or down.
+    #[arg(
+        long,
+        env = "TICKCAST_PUSHER_WEBHOOK_BACKLOG",
+        default_value_t = 10_000
+    )]
+    pub pusher_webhook_backlog: usize,
+
+    /// How long a channel stays empty, or a user away, before
+    /// channel_vacated or member_removed is sent. Someone back within it
+    /// causes no webhook at all. Pusher waits 3 seconds.
+    #[arg(long, env = "TICKCAST_PUSHER_WEBHOOK_DELAY_MS", default_value_t = 3000)]
+    pub pusher_webhook_delay_ms: u64,
+
     /// Redis URL to ingest messages from, for example redis://127.0.0.1:6379.
     #[arg(long, env = "TICKCAST_REDIS_URL", hide_env_values = true)]
     pub redis_url: Option<String>,
@@ -199,7 +235,56 @@ pub enum SlowConsumer {
     Conflate,
 }
 
+/// A kind of Pusher webhook event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum WebhookEvent {
+    /// A channel got its first subscriber.
+    ChannelOccupied,
+    /// A channel lost its last subscriber.
+    ChannelVacated,
+    /// A user joined a presence channel.
+    MemberAdded,
+    /// A user's last connection left a presence channel.
+    MemberRemoved,
+    /// A client sent a client event.
+    ClientEvent,
+    /// A client subscribed to a cache channel with no cached event.
+    CacheMiss,
+}
+
+impl WebhookEvent {
+    /// Every kind, in Pusher's order.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::ChannelOccupied,
+        Self::ChannelVacated,
+        Self::MemberAdded,
+        Self::MemberRemoved,
+        Self::ClientEvent,
+        Self::CacheMiss,
+    ];
+
+    /// Whether the kind needs every server's subscribers counted together,
+    /// which a cluster does not do yet.
+    fn is_occupancy(self) -> bool {
+        matches!(self, Self::ChannelOccupied | Self::ChannelVacated)
+    }
+}
+
 impl Config {
+    /// The webhook events to send: those asked for, or every kind this
+    /// server can send.
+    pub(crate) fn webhook_events(&self) -> Vec<WebhookEvent> {
+        if !self.pusher_webhook_events.is_empty() {
+            return self.pusher_webhook_events.clone();
+        }
+        let clustered = self.cluster_redis_url.is_some();
+        WebhookEvent::ALL
+            .into_iter()
+            .filter(|kind| !(clustered && kind.is_occupancy()))
+            .collect()
+    }
+
     /// Rejects configurations that would run without authentication by accident.
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.dev {
@@ -273,6 +358,35 @@ impl Config {
         anyhow::ensure!(
             self.ping_interval_secs > 0,
             "--ping-interval-secs must be at least 1"
+        );
+        self.validate_webhooks()
+    }
+
+    fn validate_webhooks(&self) -> anyhow::Result<()> {
+        let Some(url) = self.pusher_webhook_url.as_deref() else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.pusher_app_id.is_some(),
+            "--pusher-webhook-url needs the --pusher-app-* settings"
+        );
+        anyhow::ensure!(
+            url.starts_with("http://") || url.starts_with("https://"),
+            "--pusher-webhook-url must start with http:// or https://"
+        );
+        anyhow::ensure!(
+            self.pusher_webhook_backlog > 0,
+            "--pusher-webhook-backlog must be at least 1"
+        );
+        // Each server knows only its own subscribers; a channel empty on one
+        // server may be full on another.
+        anyhow::ensure!(
+            self.cluster_redis_url.is_none()
+                || !self
+                    .pusher_webhook_events
+                    .iter()
+                    .any(|kind| kind.is_occupancy()),
+            "channel_occupied and channel_vacated webhooks are not available in a cluster yet"
         );
         Ok(())
     }

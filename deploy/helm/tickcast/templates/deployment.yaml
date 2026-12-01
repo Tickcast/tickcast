@@ -115,6 +115,22 @@ spec:
               value: {{ .Values.pusher.clientEvents | quote }}
             - name: TICKCAST_PUSHER_CLIENT_EVENT_RATE
               value: {{ .Values.pusher.clientEventRate | int64 | quote }}
+            {{- with .Values.pusher.webhook }}
+            {{- if .enabled }}
+            # A secret: a webhook URL may carry a token.
+            - name: TICKCAST_PUSHER_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: pusher-webhook-url
+            {{- if .events }}
+            - name: TICKCAST_PUSHER_WEBHOOK_EVENTS
+              value: {{ join "," .events | quote }}
+            {{- end }}
+            - name: TICKCAST_PUSHER_WEBHOOK_BATCH
+              value: {{ .batch | quote }}
+            {{- end }}
+            {{- end }}
             {{- end }}
             {{- range $name, $value := .Values.env }}
             - name: {{ $name }}

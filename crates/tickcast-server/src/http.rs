@@ -267,7 +267,37 @@ async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     });
     #[cfg(not(feature = "redis"))]
     let cluster: Option<[(&str, &str, &str, u64); 0]> = None;
-    for (name, kind, help, value) in series.into_iter().chain(cluster.into_iter().flatten()) {
+    let webhooks = state
+        .pusher
+        .as_ref()
+        .and_then(|app| app.webhooks.as_ref())
+        .map(|hooks| {
+            [
+                (
+                    "tickcast_pusher_webhook_events_sent_total",
+                    "counter",
+                    "Pusher webhook events the receiver acknowledged.",
+                    hooks.sent(),
+                ),
+                (
+                    "tickcast_pusher_webhook_events_failed_total",
+                    "counter",
+                    "Pusher webhook events given up on after five minutes of failed requests.",
+                    hooks.failed(),
+                ),
+                (
+                    "tickcast_pusher_webhook_events_dropped_total",
+                    "counter",
+                    "Pusher webhook events dropped because --pusher-webhook-backlog was full.",
+                    hooks.dropped(),
+                ),
+            ]
+        });
+    let extra = cluster
+        .into_iter()
+        .flatten()
+        .chain(webhooks.into_iter().flatten());
+    for (name, kind, help, value) in series.into_iter().chain(extra) {
         // Writing to a String cannot fail.
         let _ = writeln!(
             body,

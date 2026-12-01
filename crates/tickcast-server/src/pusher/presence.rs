@@ -82,6 +82,14 @@ pub(crate) enum Refused<E> {
     Subscribe(E),
 }
 
+/// A connection on a presence channel.
+pub(crate) struct Entered {
+    /// The `subscription_succeeded` frame for it.
+    pub(crate) list: Frame,
+    /// Whether its user was not on the channel before.
+    pub(crate) new_user: bool,
+}
+
 #[derive(Deserialize)]
 struct ChannelData {
     user_id: serde_json::Value,
@@ -127,7 +135,6 @@ impl Joining {
         (self.user_id, self.info)
     }
 
-    #[cfg(feature = "redis")]
     pub(crate) fn user_id(&self) -> &str {
         &self.user_id
     }
@@ -235,7 +242,7 @@ impl Presence {
         joining: Joining,
         limits: Limits,
         subscribe: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Frame, Refused<E>> {
+    ) -> Result<Entered, Refused<E>> {
         let joined = self.join_locked(
             hub,
             (key, channel),
@@ -260,10 +267,13 @@ impl Presence {
         joining: Joining,
         limits: Limits,
         subscribe: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Frame, Refused<E>> {
+    ) -> Result<Entered, Refused<E>> {
         let mut roster = self.channels.entry(key.into()).or_default();
         if roster.connections.contains_key(&conn) {
-            return Ok(roster.list(channel));
+            return Ok(Entered {
+                list: roster.list(channel),
+                new_user: false,
+            });
         }
         let known = roster.members.contains_key(&joining.user_id);
         if !known && roster.members.len() >= limits.members {
@@ -271,6 +281,7 @@ impl Presence {
         }
         subscribe().map_err(Refused::Subscribe)?;
 
+        let new_user = !known;
         if let Some(member) = roster.members.get_mut(&joining.user_id) {
             member.connections += 1;
         } else {
@@ -299,13 +310,22 @@ impl Presence {
             });
         }
         roster.connections.insert(conn, joining.user_id);
-        Ok(roster.list(channel))
+        Ok(Entered {
+            list: roster.list(channel),
+            new_user,
+        })
     }
 
     /// Takes connection `conn` off the presence channel `channel` (hub name
     /// `key`). When it was its user's last connection there, the remaining
-    /// subscribers are told the user left.
-    pub(crate) fn leave(&self, hub: &Hub<Published>, (key, channel): (&str, &str), conn: ConnId) {
+    /// subscribers are told the user left, and the user is returned.
+    pub(crate) fn leave(
+        &self,
+        hub: &Hub<Published>,
+        (key, channel): (&str, &str),
+        conn: ConnId,
+    ) -> Option<Box<str>> {
+        let mut left = None;
         self.channels.remove_if_mut(key, |_, roster| {
             let Some(user_id) = roster.connections.remove(&conn) else {
                 return false;
@@ -325,9 +345,11 @@ impl Presence {
                     text: super::frame("pusher_internal:member_removed", channel, &removed),
                     except: None,
                 });
+                left = Some(user_id);
             }
             roster.connections.is_empty()
         });
+        left
     }
 
     /// The user connection `conn` joined the channel `key` as.
@@ -335,6 +357,13 @@ impl Presence {
         self.channels
             .get(key)
             .and_then(|roster| roster.connections.get(&conn).cloned())
+    }
+
+    /// Whether the user is on the channel `key`.
+    pub(crate) fn has_user(&self, key: &str, user_id: &str) -> bool {
+        self.channels
+            .get(key)
+            .is_some_and(|roster| roster.members.contains_key(user_id))
     }
 
     /// The ids of the users on the channel `key`.
@@ -387,14 +416,16 @@ mod tests {
         user_id: &str,
         limits: Limits,
     ) -> Result<Frame, Refused<()>> {
-        presence.join(
-            hub,
-            ROOM,
-            (conn, conn.get()),
-            joining(user_id),
-            limits,
-            || Ok(()),
-        )
+        presence
+            .join(
+                hub,
+                ROOM,
+                (conn, conn.get()),
+                joining(user_id),
+                limits,
+                || Ok(()),
+            )
+            .map(|entered| entered.list)
     }
 
     /// Joins with plenty of room and returns the member list, parsed.
@@ -462,7 +493,9 @@ mod tests {
         let again = presence.join(&hub, ROOM, (conn, 1), joining("8"), ROOMY, || {
             Err("subscribed again")
         });
-        let list = data_of(&again.expect("the list again"));
+        let entered = again.expect("the list again");
+        assert!(!entered.new_user);
+        let list = data_of(&entered.list);
         assert_eq!(list["presence"]["ids"], json!(["7"]));
         assert_eq!(presence.user_of(KEY, conn).as_deref(), Some("7"));
 

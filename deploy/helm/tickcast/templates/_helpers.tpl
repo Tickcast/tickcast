@@ -36,7 +36,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{/* Whether the chart creates that Secret itself. */}}
 {{- define "tickcast.createSecret" -}}
-{{- if and (not .Values.auth.existingSecret) (or .Values.auth.jwtSecret .Values.auth.apiKey .Values.redis.url .Values.cluster.redisUrl .Values.pusher.appSecret) }}true{{ end }}
+{{- if and (not .Values.auth.existingSecret) (or .Values.auth.jwtSecret .Values.auth.apiKey .Values.redis.url .Values.cluster.redisUrl .Values.pusher.appSecret .Values.pusher.webhook.url) }}true{{ end }}
 {{- end }}
 
 {{/*
@@ -71,6 +71,13 @@ open by accident, with a message saying what to change.
 {{- /* Pusher's API publishes to the replica it reaches, and presence lists live in each replica. */}}
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.cluster.enabled) }}
 {{- fail "pusher.enabled with replicaCount above 1 needs cluster.enabled: without it, an event sent through Pusher's API reaches only the replica that received it" }}
+{{- end }}
+{{- if and .Values.pusher.webhook.enabled (not .Values.pusher.webhook.url) (not .Values.auth.existingSecret) }}
+{{- fail "pusher.webhook.enabled needs pusher.webhook.url, or pusher-webhook-url in auth.existingSecret" }}
+{{- end }}
+{{- /* Each replica counts only its own subscribers. */}}
+{{- if and .Values.cluster.enabled .Values.pusher.webhook.enabled (or (has "channel_occupied" .Values.pusher.webhook.events) (has "channel_vacated" .Values.pusher.webhook.events)) }}
+{{- fail "pusher.webhook.events: channel_occupied and channel_vacated are not available with cluster.enabled yet" }}
 {{- end }}
 {{- end }}
 {{- end }}

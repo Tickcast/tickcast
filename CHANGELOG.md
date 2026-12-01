@@ -8,9 +8,29 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Pusher webhooks, with `--pusher-webhook-url`: `channel_occupied`,
+  `channel_vacated`, `member_added`, `member_removed`, `client_event` and
+  `cache_miss`, signed with the application secret as Pusher signs them, so
+  an endpoint written for Pusher's webhooks takes them unchanged.
+  `channel_vacated` and `member_removed` wait 3 seconds
+  (`--pusher-webhook-delay-ms`), and a return within that time sends
+  nothing. Failed requests are retried for 5 minutes; events beyond
+  `--pusher-webhook-backlog` (10,000) or 32 MB are dropped, and the kinds
+  any client can cause by subscribing take at most half of it. `--pusher-webhook-events`
+  picks the events and `--pusher-webhook-batch` sends up to 100 per request.
+  In a cluster each member event is sent once, by the server that changed
+  the members in Redis; `channel_occupied` and `channel_vacated` are not
+  available there yet. Metrics `tickcast_pusher_webhook_events_sent_total`,
+  `_failed_total` and `_dropped_total`; Helm values `pusher.webhook.enabled`,
+  `.url` (kept in the Secret), `.events` and `.batch`.
 - `docs/migrate-from-pusher.md`: moving a running application from Pusher
   without dropping events, with settings for Laravel, Pusher's server
   libraries, `pusher-js` and the mobile clients.
+
+### Changed
+
+- The release binary is about 7 MB instead of 5 MB: webhooks need an HTTP
+  client with TLS.
 
 ## [0.3.0] - 2026-12-01
 

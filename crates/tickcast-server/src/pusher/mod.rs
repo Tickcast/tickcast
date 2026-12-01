@@ -9,6 +9,7 @@
 pub(crate) mod api;
 pub(crate) mod presence;
 pub(crate) mod socket;
+pub(crate) mod webhook;
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -65,6 +66,8 @@ pub(crate) struct App {
     instance: u32,
     /// Who is on each presence channel.
     pub(crate) presence: presence::Presence,
+    /// With `--pusher-webhook-url`.
+    pub(crate) webhooks: Option<webhook::Webhooks>,
 }
 
 /// What a connection that speaks Pusher needs to remember.
@@ -154,6 +157,7 @@ impl App {
             instance: (ids.hash_one("instance") as u32).max(1),
             ids,
             presence: presence::Presence::default(),
+            webhooks: webhook::Webhooks::from_config(config),
         })
     }
 
@@ -168,6 +172,11 @@ impl App {
     /// The application's id.
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The application's key.
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
 
     /// A socket id: two numbers joined by a dot, the form Pusher's libraries

@@ -35,6 +35,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 jsonwebtoken.workspace = true
 redis = { workspace = true, optional = true }
+# Pusher webhooks, to http:// and https:// receivers.
+reqwest = { workspace = true, features = ["rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -45,7 +47,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 [dev-dependencies]
 # Cluster tests read and change the cluster's state in Redis directly.
 redis.workspace = true
-reqwest.workspace = true
 tokio-tungstenite.workspace = true
 
 [lints]

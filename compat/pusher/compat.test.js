@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { after, before, test } from "node:test";
 
@@ -20,6 +21,10 @@ let port;
 let server;
 let backend;
 const clients = [];
+// The webhooks the application's endpoint received, as the server library
+// reads them.
+const webhooks = [];
+let hookServer;
 
 async function freePort() {
   const probe = createServer();
@@ -89,6 +94,18 @@ before(async () => {
   if (!binary) {
     return;
   }
+  // The application's webhook endpoint, checking requests with the server
+  // library, as an application does.
+  hookServer = createHttpServer((request, response) => {
+    let rawBody = "";
+    request.on("data", (chunk) => (rawBody += chunk));
+    request.on("end", () => {
+      webhooks.push(backend.webhook({ headers: request.headers, rawBody }));
+      response.end();
+    });
+  });
+  hookServer.listen(0, "127.0.0.1");
+  await once(hookServer, "listening");
   port = await freePort();
   server = spawn(
     binary,
@@ -103,6 +120,10 @@ before(async () => {
       "--pusher-app-secret",
       app.secret,
       "--pusher-client-events",
+      "--pusher-webhook-url",
+      `http://127.0.0.1:${hookServer.address().port}/hooks`,
+      "--pusher-webhook-delay-ms",
+      "200",
     ],
     { stdio: "ignore" },
   );
@@ -121,6 +142,7 @@ after(() => {
     client.disconnect();
   }
   server?.kill("SIGKILL");
+  hookServer?.close();
 });
 
 const options = { skip: !binary && "set TICKCAST_BIN to run" };
@@ -284,4 +306,23 @@ test("client events reach the other clients on the channel, with the sender on a
   lobbyAlice.trigger("client-wave", {});
   await until(() => senders.length === 1, "Bob gets the wave");
   assert.deepEqual(senders, ["alice"]);
+});
+
+test("webhooks are signed so that the server library accepts them", options, async () => {
+  const events = (channel) =>
+    webhooks.flatMap((hook) => hook.getEvents()).filter((event) => event.channel === channel);
+  const client = await connect();
+  await subscribe(client, "webhook-news");
+  await until(() => events("webhook-news").length === 1, "the channel is reported occupied");
+
+  client.unsubscribe("webhook-news");
+  await until(() => events("webhook-news").length === 2, "the channel is reported vacated");
+  assert.deepEqual(
+    events("webhook-news").map((event) => event.name),
+    ["channel_occupied", "channel_vacated"],
+  );
+  for (const hook of webhooks) {
+    assert.equal(hook.isValid(), true, "signed with the application secret");
+    assert.ok(hook.getTime() instanceof Date);
+  }
 });

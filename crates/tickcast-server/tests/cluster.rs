@@ -955,7 +955,19 @@ async fn the_members_of_a_server_gone_silent_are_taken_off() {
         .await
         .expect("seed");
 
-    let a = start_pusher(&prefix, &[]).await;
+    let mut hooks = webhook_receiver().await;
+    let a = start_pusher(
+        &prefix,
+        &[
+            "--pusher-webhook-url",
+            &hooks.url,
+            "--pusher-webhook-events",
+            "member_removed",
+            "--pusher-webhook-delay-ms",
+            "100",
+        ],
+    )
+    .await;
     let (mut alice, alice_socket) = pusher_client(a.addr).await;
     let list = data_of(&join_presence(&mut alice, &alice_socket, "presence-room", "1").await);
     // Whichever comes first: the list still has user 9, or Alice hears 9 go.
@@ -971,6 +983,11 @@ async fn the_members_of_a_server_gone_silent_are_taken_off() {
         .await
         .expect("EXISTS");
     assert!(!left, "the silent server's record is gone");
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "member_removed", "channel": "presence-room", "user_id": "9"}),
+        "the server that took it off says so"
+    );
 }
 
 #[tokio::test]
@@ -1189,5 +1206,116 @@ async fn a_presence_channels_numbering_does_not_expire_while_it_has_members() {
     assert!(
         sets.is_empty(),
         "the server's set of channels emptied: {sets:?}"
+    );
+}
+
+/// A backend's webhook endpoint shared by the servers of a test.
+struct Webhooks {
+    url: String,
+    bodies: tokio::sync::mpsc::UnboundedReceiver<Value>,
+}
+
+async fn webhook_receiver() -> Webhooks {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+
+    async fn receive(
+        State(bodies): State<tokio::sync::mpsc::UnboundedSender<Value>>,
+        headers: HeaderMap,
+        body: String,
+    ) -> StatusCode {
+        let signature = headers
+            .get("x-pusher-signature")
+            .and_then(|value| value.to_str().ok());
+        assert_eq!(signature, Some(pusher_sign(&body).as_str()));
+        let _ = bodies.send(serde_json::from_str(&body).expect("body is JSON"));
+        StatusCode::OK
+    }
+
+    let (sender, bodies) = tokio::sync::mpsc::unbounded_channel();
+    let router = axum::Router::new()
+        .route("/hooks", axum::routing::post(receive))
+        .with_state(sender);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("receiver binds");
+    let addr = listener.local_addr().expect("receiver address");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Webhooks {
+        url: format!("http://{addr}/hooks"),
+        bodies,
+    }
+}
+
+impl Webhooks {
+    /// The only event of the next request.
+    async fn next_event(&mut self) -> Value {
+        let body = tokio::time::timeout(Duration::from_secs(10), self.bodies.recv())
+            .await
+            .expect("a webhook arrives in time")
+            .expect("receiver is running");
+        let events = body["events"].as_array().expect("events");
+        assert_eq!(events.len(), 1, "{body}");
+        events[0].clone()
+    }
+}
+
+#[tokio::test]
+async fn member_webhooks_are_sent_once_for_the_whole_cluster() {
+    if redis_url().is_none() {
+        return;
+    }
+    let prefix = fresh_prefix();
+    let mut hooks = webhook_receiver().await;
+    let settings = [
+        "--pusher-webhook-url",
+        hooks.url.as_str(),
+        "--pusher-webhook-delay-ms",
+        "300",
+    ];
+    let a = start_pusher(&prefix, &settings).await;
+    let b = start_pusher(&prefix, &settings).await;
+    let added =
+        |user: &str| json!({"name": "member_added", "channel": "presence-room", "user_id": user});
+    let removed =
+        |user: &str| json!({"name": "member_removed", "channel": "presence-room", "user_id": user});
+
+    // One user on both servers is one member, added and removed once.
+    let (mut phone, phone_socket) = pusher_client(a.addr).await;
+    let (mut laptop, laptop_socket) = pusher_client(b.addr).await;
+    join_presence(&mut phone, &phone_socket, "presence-room", "1").await;
+    assert_eq!(hooks.next_event().await, added("1"));
+    join_presence(&mut laptop, &laptop_socket, "presence-room", "1").await;
+    phone.close(None).await.expect("closes");
+    laptop.close(None).await.expect("closes");
+    assert_eq!(hooks.next_event().await, removed("1"));
+
+    // A user who moves to the other server within the delay is not removed;
+    // the other server announces it again.
+    let (mut carol, carol_socket) = pusher_client(a.addr).await;
+    join_presence(&mut carol, &carol_socket, "presence-room", "2").await;
+    assert_eq!(hooks.next_event().await, added("2"));
+    let (mut dave, dave_socket) = pusher_client(a.addr).await;
+    join_presence(&mut dave, &dave_socket, "presence-room", "3").await;
+    assert_eq!(hooks.next_event().await, added("3"));
+    dave.close(None).await.expect("closes");
+    // Carol, on the channel too, hears when Redis has Dave leave.
+    loop {
+        let frame = next_json(&mut carol).await;
+        if frame["event"] == "pusher_internal:member_removed" {
+            assert_eq!(data_of(&frame)["user_id"], "3");
+            break;
+        }
+    }
+    let (mut dave_again, dave_again_socket) = pusher_client(b.addr).await;
+    join_presence(&mut dave_again, &dave_again_socket, "presence-room", "3").await;
+    assert_eq!(hooks.next_event().await, added("3"));
+    // Carol leaves from the same server after Dave did: her removal comes
+    // after the check of his.
+    carol.close(None).await.expect("closes");
+    assert_eq!(
+        hooks.next_event().await,
+        removed("2"),
+        "user 3 was not reported removed"
     );
 }
