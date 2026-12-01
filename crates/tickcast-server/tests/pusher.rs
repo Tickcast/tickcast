@@ -1485,12 +1485,10 @@ fn webhook_settings_are_checked() {
         "http://app/hooks",
         "--cluster-redis-url",
         "redis://127.0.0.1:1",
+        "--pusher-webhook-events",
+        "channel_occupied,channel_vacated",
     ];
-    assert!(valid(&cluster).is_ok(), "the default leaves occupancy out");
-    let mut occupancy = cluster.to_vec();
-    occupancy.extend(["--pusher-webhook-events", "channel_occupied"]);
-    let refused = valid(&occupancy).expect_err("not in a cluster yet");
-    assert!(refused.contains("not available in a cluster"), "{refused}");
+    assert!(valid(&cluster).is_ok(), "occupancy works in a cluster too");
     let no_app = Config::try_parse_from(["tickcast", "--dev", "--pusher-webhook-url", "http://a/"])
         .expect("parses");
     assert!(no_app.validate().is_err(), "webhooks need the application");

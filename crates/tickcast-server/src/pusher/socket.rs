@@ -299,7 +299,7 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Handled {
             Ok(entered) => {
                 if let Some(hooks) = app.webhooks.as_ref() {
                     if !was_subscribed {
-                        hooks.subscribed(&key, channel);
+                        hooks.subscribed(&state, &key, channel);
                     }
                     if entered.new_user {
                         hooks.member_added(&key, channel, &user_id);
@@ -321,7 +321,7 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Handled {
     };
     let hooks = app.webhooks.as_ref();
     if let Some(hooks) = hooks.filter(|_| !joined.already) {
-        hooks.subscribed(&key, channel);
+        hooks.subscribed(&state, &key, channel);
     }
     let mut replies = vec![event(
         "pusher_internal:subscription_succeeded",
@@ -394,6 +394,11 @@ impl ClusterJoin {
                 if joined.epoch != 0 {
                     session.skip_to(&key, joined.epoch, joined.seq);
                 }
+                // Counted only now: a refused join leaves without counting.
+                let state = session.state.clone();
+                if let Some(hooks) = state.pusher.as_ref().and_then(|app| app.webhooks.as_ref()) {
+                    hooks.subscribed(&state, &key, &channel);
+                }
                 vec![joined.list]
             }
             Err(refused) => {
@@ -426,7 +431,7 @@ fn unsubscribe(session: &mut Session, channel: &str) {
     }
     session.leave(&key);
     if let Some(hooks) = app.webhooks.as_ref() {
-        hooks.unsubscribed(&key, channel);
+        hooks.unsubscribed(&state, &key, channel);
     }
     if access(channel) == Access::Presence {
         leave_presence(&state, app, (&key, channel), session.conn);
@@ -456,7 +461,7 @@ pub(crate) fn release(state: &AppState, conn: ConnId, key: &str) {
     };
     if let Some(channel) = app.channel_of(key) {
         if let Some(hooks) = app.webhooks.as_ref() {
-            hooks.unsubscribed(key, channel);
+            hooks.unsubscribed(state, key, channel);
         }
         if access(channel) == Access::Presence {
             leave_presence(state, app, (key, channel), conn);

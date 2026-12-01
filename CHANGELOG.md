@@ -18,9 +18,10 @@ All notable changes to this project are documented here. The format follows
   `--pusher-webhook-backlog` (10,000) or 32 MB are dropped, and the kinds
   any client can cause by subscribing take at most half of it. `--pusher-webhook-events`
   picks the events and `--pusher-webhook-batch` sends up to 100 per request.
-  In a cluster each member event is sent once, by the server that changed
-  the members in Redis; `channel_occupied` and `channel_vacated` are not
-  available there yet. Metrics `tickcast_pusher_webhook_events_sent_total`,
+  In a cluster each event is sent once, by the server whose record in
+  Redis changed the member list or made a channel occupied or empty; a
+  server that takes a stopped one's connections off reports what leaves
+  with them. Metrics `tickcast_pusher_webhook_events_sent_total`,
   `_failed_total` and `_dropped_total`; Helm values `pusher.webhook.enabled`,
   `.url` (kept in the Secret), `.events` and `.batch`.
 - `docs/migrate-from-pusher.md`: moving a running application from Pusher

@@ -38,7 +38,7 @@ helm install realtime deploy/helm/tickcast -n realtime \
 | `pusher.clientEventRate` | `10` | Client events per connection per second; `0` is no limit |
 | `pusher.webhook.enabled` | `false` | Send Pusher webhooks |
 | `pusher.webhook.url` | none | Where to send them; or `pusher-webhook-url` in the Secret |
-| `pusher.webhook.events` | `[]` | Webhook events to send; empty is every kind the server can send |
+| `pusher.webhook.events` | `[]` | Webhook events to send; empty is all of them |
 | `pusher.webhook.batch` | `false` | Up to 100 events per request |
 | `env` | `{}` | Any other setting, by its `TICKCAST_*` environment variable |
 | `resources` | `{}` | |

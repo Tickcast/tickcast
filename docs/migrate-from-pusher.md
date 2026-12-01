@@ -21,7 +21,6 @@ following before you start. They do not work on Tickcast yet.
 | If your application uses | Where to look |
 |---|---|
 | Encrypted channels (`private-encrypted-`) | Channel names in your code |
-| Channel occupied or vacated webhooks, with several Tickcast servers in a cluster | Pusher dashboard, App settings, Webhooks. Member, client event and cache miss webhooks do work |
 | User sign-in (`pusher.signin()`) or watchlists | Client code; `userAuthentication` options |
 | Channel information: `GET /apps/{id}/channels` or `/channels/{name}` (`getChannelInfo`, `get_channels_info` and the like) | Backend code. The users of a presence channel do work |
 | HTTP fallback transports (`xhr_streaming`, `xhr_polling`, `sockjs`) | Clients behind proxies that block WebSockets. Tickcast speaks WebSocket only |

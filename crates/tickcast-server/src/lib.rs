@@ -142,6 +142,11 @@ impl Server {
                 while state.connections.load(Ordering::Relaxed) > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
+                // In a cluster, the channels it was the last server on.
+                #[cfg(feature = "redis")]
+                if let Some(cluster) = state.cluster.get() {
+                    cluster::presence::release_occupancy(&state, cluster).await;
+                }
                 hooks.finish().await;
             };
             if tokio::time::timeout(WEBHOOK_GRACE, flushed).await.is_err() {
