@@ -84,6 +84,16 @@ impl AppState {
         }
     }
 
+    /// Whether the server delivers everything published: always on its own,
+    /// and in a cluster while it follows the cluster's bus.
+    pub(crate) fn is_ready(&self) -> bool {
+        #[cfg(feature = "redis")]
+        if let Some(cluster) = self.cluster.get() {
+            return cluster.is_following();
+        }
+        true
+    }
+
     /// Publishes `data` to `channel` from the HTTP API: through the cluster
     /// when there is one, so that every server delivers it, and here
     /// otherwise. `subscribers` in the outcome counts this server's only.
@@ -102,6 +112,7 @@ impl AppState {
                 d: &data,
                 e: None,
                 s: None,
+                a: None,
             };
             let seq = cluster.publish(self, channel, &wire).await?;
             return Ok(PublishOutcome {

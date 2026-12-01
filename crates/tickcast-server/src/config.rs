@@ -73,6 +73,16 @@ pub struct Config {
     )]
     pub cluster_prefix: String,
 
+    /// Milliseconds between heartbeats on the cluster's bus. A bus silent
+    /// for three of them is taken as a lost connection. Hidden: for tests.
+    #[arg(
+        long,
+        env = "TICKCAST_CLUSTER_HEARTBEAT_MS",
+        default_value_t = 2000,
+        hide = true
+    )]
+    pub cluster_heartbeat_ms: u64,
+
     /// Redis channels with this prefix are forwarded; the prefix is stripped.
     #[arg(long, env = "TICKCAST_REDIS_PREFIX", default_value = "tickcast:")]
     pub redis_prefix: String,
@@ -175,6 +185,10 @@ impl Config {
         anyhow::ensure!(
             self.cluster_redis_url.as_deref() != Some(""),
             "--cluster-redis-url must not be empty"
+        );
+        anyhow::ensure!(
+            self.cluster_heartbeat_ms >= 50,
+            "--cluster-heartbeat-ms must be at least 50"
         );
         // An empty secret would be accepted as a real one: tokens signed with
         // an empty key, or an empty bearer key, would then be valid.

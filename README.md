@@ -96,6 +96,9 @@ tickcast --jwt-secret "$JWT_SECRET" --api-key "$API_KEY"
 - Publishers send `Authorization: Bearer <API key>`.
 - Terminate TLS in front of Tickcast (nginx, Caddy, a cloud load balancer).
 - `/metrics` is unauthenticated; keep it on a private network.
+- `/healthz` says the process is up; `/readyz` says it is delivering, which
+  in a cluster means it follows the cluster's bus. Point load balancers at
+  `/readyz`.
 - Set `--max-connections` to what the machine can hold, and the process's
   open-file limit above it.
 

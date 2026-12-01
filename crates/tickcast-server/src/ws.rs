@@ -473,17 +473,25 @@ impl Session {
         let mut batch = Vec::new();
         let mut more = false;
         let me = self.excluded_as();
+        // Pusher clients never see sequence numbers, so a channel whose
+        // numbering started over is no reason to disconnect them.
+        let numbers_matter = matches!(self.dialect, Dialect::Native(_));
         for subscription in &mut self.subscriptions {
-            more |= self
-                .state
-                .hub
-                .drain(subscription, FRAMES_PER_TURN, |published| {
-                    // A publisher may ask that one connection, its own, does
-                    // not get the message back.
-                    if published.except.is_none() || published.except != me {
-                        batch.push(Message::Text(published.text));
-                    }
-                })?;
+            let mut push = |published: Published| {
+                // A publisher may ask that one connection, its own, does not
+                // get the message back.
+                if published.except.is_none() || published.except != me {
+                    batch.push(Message::Text(published.text));
+                }
+            };
+            let hub = &self.state.hub;
+            more |= match hub.drain(subscription, FRAMES_PER_TURN, &mut push) {
+                Err(DrainError::Renumbered) if !numbers_matter => {
+                    hub.rebase(subscription);
+                    hub.drain(subscription, FRAMES_PER_TURN, &mut push)?
+                }
+                drained => drained?,
+            };
         }
         if more {
             // Come back for the rest after this batch has been written.

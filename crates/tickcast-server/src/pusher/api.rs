@@ -282,10 +282,13 @@ async fn publish(state: &AppState, trigger: &Trigger) -> Result<(), ApiError> {
                 e: Some(&trigger.name),
                 // Each server matches it against the ids it issued itself.
                 s: trigger.socket_id.as_deref(),
+                a: Some(app.id()),
             };
             cluster
                 .publish(state, &app.hub_key(channel), &wire)
                 .await
+                // Events already sent to other channels of this request stay
+                // sent; docs/pusher.md says so.
                 .map_err(|unavailable| ApiError::Unavailable(unavailable.to_string()))?;
         }
         return Ok(());

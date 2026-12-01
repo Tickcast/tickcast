@@ -114,10 +114,25 @@ What it costs and needs:
   stay connected meanwhile, and the replicas reconnect by themselves when
   Redis is back.
 - **Use a Redis that keeps its data**, with persistence or a managed service.
-  If Redis loses a channel's state anyway, the replicas carry its numbering
-  on from what they hold; when none of them holds the channel, the numbering
-  starts over, and clients still on it are asked to reconnect (WebSocket
-  close code 1012) and told they may have missed messages.
+  If Redis loses data anyway, or comes back from an older copy, the cluster
+  protects the numbering:
+  - Every replica raises Redis's numbering to what it has delivered when it
+    reconnects, and a replica that publishes never numbers below what it
+    holds, so numbers are not used twice.
+  - A message that still arrives with a number a replica has already
+    delivered is not delivered under it; the next number is skipped instead,
+    so clients see a gap and refetch. `tickcast_cluster_stale_messages_total`
+    counts these.
+  - A channel that no replica holds a numbering for starts a new epoch.
+    Tickcast clients still on it are asked to reconnect (WebSocket close
+    code 1012) and told they may have missed messages; Pusher clients, who
+    never see numbers, just carry on.
+- **Each replica checks it can hear the cluster.** Replicas publish a
+  heartbeat every 2 seconds, and a replica that hears nothing for 6 seconds
+  takes its connection for dead and follows the cluster again, reloading
+  every channel. Meanwhile `/readyz` answers 503 (the chart's readiness
+  probe uses it) and `tickcast_cluster_following` is 0; `/healthz` stays
+  up.
 - **Recovery on another replica needs that replica to have kept the
   channel's recent messages.** A replica keeps them while some client of its
   own is on the channel. For channels a single client follows, run with
@@ -129,7 +144,11 @@ What it costs and needs:
   Redis pub/sub itself (`redis.enabled`) cannot be numbered for the whole
   cluster, so the two cannot be combined.
 - **One Redis, not Redis Cluster.** A Sentinel-managed or managed Redis with
-  a single primary works; sharded Redis Cluster is not supported yet.
+  a single primary works; sharded Redis Cluster is not supported yet. The
+  Redis user needs to run scripts, publish and subscribe on the bus, and
+  read and write the keys under `cluster.prefix`, which it scans when a
+  replica starts. A replica refuses to start if Redis says no, rather than
+  waiting forever.
 
 The older way to run several replicas, `redis.enabled` with every message
 published through Redis, still works. There each replica numbers channels on
