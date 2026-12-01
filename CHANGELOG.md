@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `docs/migrate-from-pusher.md`: moving a running application from Pusher
+  without dropping events, with settings for Laravel, Pusher's server
+  libraries, `pusher-js` and the mobile clients.
+
 ## [0.3.0] - 2026-12-01
 
 Pusher compatibility, clustering, recovery on reconnect, a container image

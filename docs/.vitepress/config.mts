@@ -109,6 +109,7 @@ export default defineConfig({
         text: "Guides",
         items: [
           { text: "Deploying", link: "/deploy" },
+          { text: "Migrate from Pusher", link: "/migrate-from-pusher" },
           { text: "Pusher compatibility", link: "/pusher" },
           { text: "JavaScript client", link: "/clients/js" },
         ],

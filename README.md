@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="docs">Docs</a> ·
+  <a href="https://tickcast.github.io/tickcast/">Docs</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="clients/js">JavaScript client</a> ·
   <a href="#roadmap">Roadmap</a>
@@ -144,7 +144,8 @@ strips the prefix to get the channel name.
   reconnect, resubscribe and gap detection ([clients/js](clients/js)).
 - **Pusher compatible.** Applications written for Pusher, with `pusher-js`,
   Laravel Echo or Pusher's server libraries, work by changing the host they
-  point at ([docs/pusher.md](docs/pusher.md)).
+  point at ([docs/pusher.md](docs/pusher.md); moving a live application:
+  [docs/migrate-from-pusher.md](docs/migrate-from-pusher.md)).
 
 ## Benchmarks
 
@@ -288,6 +289,8 @@ clients/js         JavaScript and TypeScript client.
 compat/pusher      Pusher's own libraries run against the server.
 docs/protocol.md   Protocol specification.
 docs/pusher.md     Pusher compatibility: what is covered and how to use it.
+docs/migrate-from-pusher.md
+                   Moving a running application from Pusher.
 docs/benchmarks.md Comparison with other gateways, and how to reproduce it.
 docs/deploy.md     Running it in containers and on Kubernetes.
 bench/compare.sh   Script that runs the comparison.
