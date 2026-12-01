@@ -3,12 +3,18 @@
 //
 //   node deploy/smoke.mjs http://127.0.0.1:8080
 //
+// With a second URL it publishes there instead, which checks that two
+// servers of a cluster share their channels:
+//
+//   node deploy/smoke.mjs http://127.0.0.1:8080 http://127.0.0.1:8081
+//
 // For a server with secrets, set TICKCAST_JWT_SECRET (a connection token is
 // signed with it) and TICKCAST_API_KEY. Needs Node.js 22 or later, for its
 // built-in WebSocket. Exits non-zero, saying why, if anything fails.
 import { createHmac, randomUUID } from "node:crypto";
 
 const base = new URL(process.argv[2] ?? "http://127.0.0.1:8080");
+const publishBase = new URL(process.argv[3] ?? base);
 const secret = process.env.TICKCAST_JWT_SECRET;
 const apiKey = process.env.TICKCAST_API_KEY;
 const channel = `smoke-${randomUUID()}`;
@@ -53,7 +59,7 @@ socket.addEventListener("message", async (event) => {
       socket.send(JSON.stringify({ op: "sub", ch: channel }));
       break;
     case "sub_ok": {
-      const response = await fetch(new URL("/v1/publish", base), {
+      const response = await fetch(new URL("/v1/publish", publishBase), {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -68,7 +74,8 @@ socket.addEventListener("message", async (event) => {
     }
     case "msg":
       if (frame.ch === channel && frame.data?.marker === marker) {
-        console.log(`smoke test passed against ${base.origin}`);
+        const through = publishBase.origin === base.origin ? "" : `, published through ${publishBase.origin}`;
+        console.log(`smoke test passed against ${base.origin}${through}`);
         process.exit(0);
       }
       break;

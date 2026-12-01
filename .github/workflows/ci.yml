@@ -134,24 +134,35 @@ jobs:
       - uses: helm/kind-action@v1
         with:
           cluster_name: tickcast-ci
-      # Installed with secrets, under the strictest pod security standard,
-      # then a message goes through it end to end.
-      - name: Install the chart in a cluster and send a message through it
+      # Two replicas sharing their channels through a Redis, installed with
+      # secrets under the strictest pod security standard. A client on each
+      # pod gets a message published through the other.
+      - name: Install the chart as a cluster and send messages across it
         run: |
           kind load docker-image tickcast:release --name tickcast-ci
+          kubectl create deployment redis --image=redis:7-alpine --port=6379
+          kubectl expose deployment redis --port=6379
+          kubectl rollout status deployment/redis --timeout=120s
           kubectl create namespace realtime
           kubectl label namespace realtime pod-security.kubernetes.io/enforce=restricted
           helm install rt deploy/helm/tickcast -n realtime --wait --timeout 180s \
             --set image.repository=tickcast --set image.tag=release --set image.pullPolicy=Never \
-            --set auth.jwtSecret=ci-jwt-secret --set auth.apiKey=ci-api-key
-          kubectl -n realtime port-forward svc/rt-tickcast 8080:8080 &
-          for attempt in $(seq 1 30); do
-            curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 && break
-            sleep 1
+            --set auth.jwtSecret=ci-jwt-secret --set auth.apiKey=ci-api-key \
+            --set replicaCount=2 --set cluster.enabled=true \
+            --set cluster.redisUrl=redis://redis.default.svc:6379
+          pods=($(kubectl -n realtime get pods -o name))
+          kubectl -n realtime port-forward "${pods[0]}" 8081:8080 &
+          kubectl -n realtime port-forward "${pods[1]}" 8082:8080 &
+          for port in 8081 8082; do
+            for attempt in $(seq 1 30); do
+              curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && break
+              sleep 1
+            done
           done
-          TICKCAST_JWT_SECRET=ci-jwt-secret TICKCAST_API_KEY=ci-api-key \
-            node deploy/smoke.mjs http://127.0.0.1:8080
+          export TICKCAST_JWT_SECRET=ci-jwt-secret TICKCAST_API_KEY=ci-api-key
+          node deploy/smoke.mjs http://127.0.0.1:8081 http://127.0.0.1:8082
+          node deploy/smoke.mjs http://127.0.0.1:8082 http://127.0.0.1:8081
       - name: Show the server's logs
         if: failure()
-        run: kubectl -n realtime logs deploy/rt-tickcast --tail 100 || true
+        run: kubectl -n realtime logs -l app.kubernetes.io/name=tickcast --prefix --tail 100 || true
 
