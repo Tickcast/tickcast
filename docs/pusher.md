@@ -29,6 +29,11 @@ tickcast --jwt-secret "$JWT_SECRET" --api-key "$API_KEY" \
 | `--pusher-presence-join-rate` | `TICKCAST_PUSHER_PRESENCE_JOIN_RATE` | Presence channels one connection may join per second (default 10); `0` is no limit |
 | `--pusher-client-events` | `TICKCAST_PUSHER_CLIENT_EVENTS` | Let clients send events to each other; see [Client events](#client-events). Off by default |
 | `--pusher-client-event-rate` | `TICKCAST_PUSHER_CLIENT_EVENT_RATE` | Client events one connection may send per second (default 10, as on Pusher); `0` is no limit |
+| `--pusher-webhook-url` | `TICKCAST_PUSHER_WEBHOOK_URL` | Where to send [webhooks](#webhooks), `http://` or `https://`. No webhooks without it |
+| `--pusher-webhook-events` | `TICKCAST_PUSHER_WEBHOOK_EVENTS` | Webhook events to send, comma-separated; by default every kind the server can send |
+| `--pusher-webhook-batch` | `TICKCAST_PUSHER_WEBHOOK_BATCH` | Up to 100 events per request, as Pusher's batch webhooks. Off: one per request |
+| `--pusher-webhook-backlog` | `TICKCAST_PUSHER_WEBHOOK_BACKLOG` | Webhook events that may wait to be sent (default 10,000); further ones are dropped |
+| `--pusher-webhook-delay-ms` | `TICKCAST_PUSHER_WEBHOOK_DELAY_MS` | How long before `channel_vacated` and `member_removed` (default 3,000, as on Pusher) |
 
 One server answers for one application.
 
@@ -114,7 +119,7 @@ application's id, key and secret.
 | Encrypted channels (`private-encrypted-`) | No |
 | User sign-in (`pusher:signin`), watchlists | No |
 | The API's other read endpoints (`GET /apps/{id}/channels` and `/channels/{channel}`) | No |
-| Webhooks | No |
+| Webhooks | Yes; `channel_occupied` and `channel_vacated` not yet in a cluster. See below |
 | More than one application per server | No |
 
 ## Presence channels
@@ -179,6 +184,62 @@ application turns it on in its settings.
 
 A refused client event is answered with `pusher:error` saying why, and the
 connection stays open.
+
+## Webhooks
+
+With `--pusher-webhook-url`, the server tells your backend what happens on
+its channels, as Pusher's webhooks do. Each request is a `POST` with a JSON
+body, `{"time_ms": ..., "events": [...]}`, and two headers: `X-Pusher-Key`,
+the application key, and `X-Pusher-Signature`, the hex HMAC-SHA256 of the
+body under the application secret. Pusher's server libraries check them
+unchanged (`pusher.webhook(request)` in Node.js, `$pusher->webhook(...)` in
+PHP), so the endpoint that receives Pusher's webhooks today receives these.
+
+| Event | Sent when | Fields |
+|---|---|---|
+| `channel_occupied` | A channel gets its first subscriber | `channel` |
+| `channel_vacated` | A channel has had no subscriber for the delay | `channel` |
+| `member_added` | A user joins a presence channel | `channel`, `user_id` |
+| `member_removed` | A user has been off a presence channel for the delay | `channel`, `user_id` |
+| `client_event` | A client sends a client event | `channel`, `event`, `data`, `socket_id`, and `user_id` on a presence channel |
+| `cache_miss` | A client subscribes to a cache channel with no cached event; at most once a second per channel | `channel` |
+
+- **The delay.** `channel_vacated` and `member_removed` wait 3 seconds
+  (`--pusher-webhook-delay-ms`). A channel subscribed to again, or a user
+  back, within that time sends neither event nor a new `channel_occupied`
+  or `member_added`, so a page reload sends nothing.
+- **Choose the events** with `--pusher-webhook-events`, for example
+  `member_added,member_removed`. Without it the server sends every kind.
+- **Delivery.** A request the endpoint answers with anything but 2xx, or
+  not within 10 seconds, is sent again with growing pauses for 5 minutes,
+  then given up on. Up to 8 requests are in flight at a time. Like
+  Pusher's, webhooks may arrive out of order: use `time_ms` if order
+  matters.
+- **Limits.** Events waiting beyond `--pusher-webhook-backlog`, or beyond
+  32 MB, are dropped. `channel_occupied`, `channel_vacated` and
+  `cache_miss`, which any client can cause by subscribing, may fill only
+  half the backlog, so they never push out member and client events. If an
+  application's public channels are open to anyone and you do not need
+  those three, leave them out with `--pusher-webhook-events`. Delayed
+  events waiting for their delay are capped by the backlog too; past it,
+  they are sent at once.
+- **TLS.** `https://` endpoints need a certificate from a public
+  authority: the server checks it against the Mozilla roots built into it,
+  not the system's. `HTTPS_PROXY` and `HTTP_PROXY` are followed if set.
+- **On shutdown** the server sends what is still waiting at once, delayed
+  events included, for up to 5 seconds.
+- **Metrics:** `tickcast_pusher_webhook_events_sent_total`,
+  `_failed_total` (given up on) and `_dropped_total` (backlog full).
+
+**In a cluster**, every member event is sent once, by the server that
+changed the member list in Redis; a server that takes a stopped server's
+connections off sends the `member_removed` events for them. A user who moves
+to another server within the delay is not reported removed, but that
+server sends a second `member_added` for it. Client events are reported by
+the server of the client that sent them, and cache misses by each server
+for its own clients. `channel_occupied` and `channel_vacated` are not
+available in a cluster yet: each server knows only its own subscribers, and
+the server refuses to start if they are asked for.
 
 ## How it differs from Pusher
 

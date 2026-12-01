@@ -140,7 +140,7 @@ strips the prefix to get the channel name.
 - **JWT connection tokens** with per-channel permissions, and an API key for
   publishing.
 - **Prometheus metrics** at `/metrics`, health check at `/healthz`.
-- **One static-ish binary, about 4 MB.** No runtime, no required database.
+- **One static-ish binary, about 7 MB.** No runtime, no required database.
 - **JavaScript and TypeScript client** for browsers and Node.js, with
   reconnect, resubscribe and gap detection ([clients/js](clients/js)).
 - **Pusher compatible.** Applications written for Pusher, with `pusher-js`,
@@ -217,8 +217,8 @@ realtime.subscribe("scores", (message) => console.log(message.data));
 **Pusher's libraries.** Start the server with `--pusher-app-id`,
 `--pusher-app-key` and `--pusher-app-secret`, and `pusher-js`, Laravel Echo
 and Pusher's server libraries connect to it as they do to Pusher. Public,
-private, presence and cache channels, client events and the events API are
-covered, on one server or a cluster. [docs/pusher.md](docs/pusher.md) has the
+private, presence and cache channels, client events, webhooks and the events
+API are covered, on one server or a cluster. [docs/pusher.md](docs/pusher.md) has the
 details, including what to set before exposing it, since Pusher clients
 connect without a token. CI runs Pusher's own libraries against the server.
 
@@ -262,6 +262,11 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--pusher-presence-join-rate` | `TICKCAST_PUSHER_PRESENCE_JOIN_RATE` | `10` | Presence channels one connection may join per second; `0` is no limit |
 | `--pusher-client-events` | `TICKCAST_PUSHER_CLIENT_EVENTS` | off | Let Pusher clients send `client-` events to each other on private and presence channels |
 | `--pusher-client-event-rate` | `TICKCAST_PUSHER_CLIENT_EVENT_RATE` | `10` | Client events one connection may send per second; `0` is no limit |
+| `--pusher-webhook-url` | `TICKCAST_PUSHER_WEBHOOK_URL` | none | Where to send Pusher webhooks, signed as Pusher signs them |
+| `--pusher-webhook-events` | `TICKCAST_PUSHER_WEBHOOK_EVENTS` | all | Webhook events to send, comma-separated; in a cluster, all but `channel_occupied` and `channel_vacated` |
+| `--pusher-webhook-batch` | `TICKCAST_PUSHER_WEBHOOK_BATCH` | off | Send up to 100 webhook events per request |
+| `--pusher-webhook-backlog` | `TICKCAST_PUSHER_WEBHOOK_BACKLOG` | `10000` | Webhook events that may wait to be sent; further ones are dropped |
+| `--pusher-webhook-delay-ms` | `TICKCAST_PUSHER_WEBHOOK_DELAY_MS` | `3000` | Wait before `channel_vacated` and `member_removed`; a return within it cancels both |
 | `--channel-buffer` | `TICKCAST_CHANNEL_BUFFER` | `256` | Messages a channel keeps for subscribers that have not read them yet |
 | `--channel-buffer-secs` | `TICKCAST_CHANNEL_BUFFER_SECS` | `10` | Longest a channel keeps a message for subscribers that have not read it |
 | `--buffer-idle-channels` | `TICKCAST_BUFFER_IDLE_CHANNELS` | off | Keep the buffer of channels nobody is subscribed to, so a channel's only subscriber can recover after a reconnect; costs memory per channel |

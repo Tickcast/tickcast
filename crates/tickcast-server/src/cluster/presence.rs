@@ -88,7 +88,7 @@ local function drop_connection(state, members, field, user)
     redis.call('SREM', ARGV[6] .. server, members)
   end
   if redis.call('HINCRBY', members, 'u:' .. user, -1) > 0 then
-    return
+    return false
   end
   local body = redis.call('HGET', members, 'r:' .. user)
   local bytes = redis.call('HGET', members, 'w:' .. user) or '0'
@@ -100,6 +100,7 @@ local function drop_connection(state, members, field, user)
   if body then
     publish_on(state, members, body)
   end
+  return true
 end
 ";
 
@@ -111,10 +112,12 @@ end
 /// the connection's field; user id; user info (empty for none); the events
 /// that announce the user's arrival and departure; most users; the user's
 /// bytes in the member list, and the most the members may take.
-/// Returns `{'ok', epoch, seq, {field, value, ...}}` with the `u:` and `i:`
-/// fields of the members hash, `{'full'}` or `{'large'}`.
+/// Returns `{'ok', epoch, seq, {field, value, ...}, added}` with the `u:`
+/// and `i:` fields of the members hash and 1 if the user is new to the
+/// channel, `{'full'}` or `{'large'}`.
 const JOIN: &str = r"
 local state, m = KEYS[1], KEYS[2]
+local added = 0
 if redis.call('HEXISTS', m, ARGV[8]) == 0 then
   local user = ARGV[9]
   if redis.call('HEXISTS', m, 'u:' .. user) == 1 then
@@ -130,6 +133,7 @@ if redis.call('HEXISTS', m, ARGV[8]) == 0 then
     redis.call('HINCRBY', m, 'n', 1)
     redis.call('HINCRBY', m, 'b', ARGV[14])
     publish_on(state, m, ARGV[11])
+    added = 1
   end
   redis.call('HSET', m, ARGV[8], user)
   redis.call('HINCRBY', m, 'k:' .. ARGV[7], 1)
@@ -152,25 +156,28 @@ for i = 1, #fields, 2 do
     list[#list + 1] = fields[i + 1]
   end
 end
-return {'ok', redis.call('HGET', state, 'e') or '0', redis.call('HGET', state, 's') or '0', list}
+return {'ok', redis.call('HGET', state, 'e') or '0', redis.call('HGET', state, 's') or '0', list, added}
 ";
 
 /// Takes one connection off a presence channel. KEYS: channel state,
 /// members hash. ARGV after the common ones: the connection's field.
+/// Returns the user if it left the channel with it, and `''` otherwise.
 const LEAVE: &str = r"
 local user = redis.call('HGET', KEYS[2], ARGV[7])
 if not user then
-  return 0
+  return ''
 end
-drop_connection(KEYS[1], KEYS[2], ARGV[7], user)
-return 1
+if drop_connection(KEYS[1], KEYS[2], ARGV[7], user) then
+  return user
+end
+return ''
 ";
 
 /// Takes every connection of one server off a presence channel, except the
 /// fields named. KEYS: channel state, members hash, that server's set of
 /// members hashes. ARGV after the common ones: the prefix of that server's
 /// fields; the fields to keep. Returns `{removed, {fields to keep that the
-/// hash does not have}}`.
+/// hash does not have}, {users who left the channel}}`.
 const PRUNE: &str = r"
 local keep = {}
 for i = 8, #ARGV do
@@ -178,14 +185,16 @@ for i = 8, #ARGV do
 end
 local prefix = ARGV[7]
 local fields = redis.call('HGETALL', KEYS[2])
-local removed = 0
+local removed, gone = 0, {}
 for i = 1, #fields, 2 do
   local field = fields[i]
   if string.sub(field, 1, #prefix) == prefix then
     if keep[field] ~= nil then
       keep[field] = true
     else
-      drop_connection(KEYS[1], KEYS[2], field, fields[i + 1])
+      if drop_connection(KEYS[1], KEYS[2], field, fields[i + 1]) then
+        gone[#gone + 1] = fields[i + 1]
+      end
       removed = removed + 1
     end
   end
@@ -201,7 +210,7 @@ end
 if kept == 0 then
   redis.call('SREM', KEYS[3], KEYS[2])
 end
-return {removed, missing}
+return {removed, missing, gone}
 ";
 
 /// Records this server's heartbeat with Redis's clock and returns whether it
@@ -263,6 +272,8 @@ pub(crate) struct Joined {
     /// Epoch 0 when the channel has no numbering in Redis.
     pub(crate) epoch: u64,
     pub(crate) seq: u64,
+    /// Whether the connection's user is new to the channel.
+    pub(crate) added: bool,
 }
 
 /// Why a connection did not join a presence channel through the cluster.
@@ -601,11 +612,16 @@ async fn start(state: Arc<AppState>, cluster: Arc<Cluster>, op: Op) -> Done {
             let keys = [cluster.key(&key), presence.members_key(&key)];
             let mut args = common(&state, &cluster, &key);
             args.push(field(cluster.id, conn));
-            let sent: redis::RedisResult<i64> = presence
+            let sent: redis::RedisResult<String> = presence
                 .leave
                 .call(&keys, &args)
                 .query_async(&mut connection)
                 .await;
+            if let Ok(user_id) = sent.as_deref() {
+                if !user_id.is_empty() {
+                    member_removed(&state, &key, user_id);
+                }
+            }
             Done::Left {
                 key,
                 conn,
@@ -697,7 +713,13 @@ async fn send_join(
         .query_async(&mut connection)
         .await
         .map_err(|_| NotJoined::Unavailable)?;
-    read_join(channel, reply)
+    let joined = read_join(channel, reply)?;
+    if joined.added {
+        if let Some(hooks) = app.webhooks.as_ref() {
+            hooks.member_added(key, channel, user_id);
+        }
+    }
+    Ok(joined)
 }
 
 /// Reads JOIN's answer.
@@ -748,7 +770,13 @@ fn read_join(channel: &str, reply: redis::Value) -> Result<Joined, NotJoined> {
         channel,
         members.iter().map(|(id, info)| (*id, info.as_deref())),
     );
-    Ok(Joined { list, epoch, seq })
+    let added = number(4) == Some(1);
+    Ok(Joined {
+        list,
+        epoch,
+        seq,
+        added,
+    })
 }
 
 /// Applies a finished request to this server's state.
@@ -913,12 +941,41 @@ async fn prune(
     args.push(prefix.to_owned());
     args.extend_from_slice(keep);
     let mut connection = cluster.connection.clone();
-    let (_removed, missing): (i64, Vec<String>) = presence
+    let (_removed, missing, gone): (i64, Vec<String>, Vec<String>) = presence
         .prune
         .call(&keys, &args)
         .query_async(&mut connection)
         .await?;
+    for user_id in &gone {
+        member_removed(state, key, user_id);
+    }
     Ok(missing)
+}
+
+/// Sends the `member_removed` webhook for a user Redis says left the
+/// presence channel `key`. The server that ran the script sends it, so
+/// every departure is sent once.
+fn member_removed(state: &AppState, key: &str, user_id: &str) {
+    let Some(app) = state.pusher.as_ref() else {
+        return;
+    };
+    if let (Some(hooks), Some(channel)) = (app.webhooks.as_ref(), app.channel_of(key)) {
+        hooks.member_removed(key, channel, user_id);
+    }
+}
+
+/// Whether the user is on the presence channel `key`, on any server.
+pub(crate) async fn is_member(
+    cluster: &Cluster,
+    key: &str,
+    user_id: &str,
+) -> redis::RedisResult<bool> {
+    let mut connection = cluster.connection.clone();
+    redis::cmd("HEXISTS")
+        .arg(cluster.presence.members_key(key))
+        .arg(format!("u:{user_id}"))
+        .query_async(&mut connection)
+        .await
 }
 
 /// Records this server's heartbeat, resyncs if the cluster took it for dead

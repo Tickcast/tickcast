@@ -284,6 +284,8 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Handled {
             }));
         }
         let me = (session.conn, socket);
+        let user_id: Box<str> = joining.user_id().into();
+        let was_subscribed = session.is_subscribed(&key);
         // The hub subscription is made under the channel's member lock, so
         // the list and the member events that follow it fit together.
         let joined = app
@@ -294,7 +296,17 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Handled {
                 Ok(())
             });
         return Handled::Now(match joined {
-            Ok(list) => vec![list],
+            Ok(entered) => {
+                if let Some(hooks) = app.webhooks.as_ref() {
+                    if !was_subscribed {
+                        hooks.subscribed(&key, channel);
+                    }
+                    if entered.new_user {
+                        hooks.member_added(&key, channel, &user_id);
+                    }
+                }
+                vec![entered.list]
+            }
             Err(NotJoined::Subscribe(error)) => refused(error),
             Err(NotJoined::Full) => vec![presence_full(channel)],
             Err(NotJoined::ListTooLarge) => {
@@ -307,6 +319,10 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Handled {
         Ok(joined) => joined,
         Err(error) => return Handled::Now(refused(error)),
     };
+    let hooks = app.webhooks.as_ref();
+    if let Some(hooks) = hooks.filter(|_| !joined.already) {
+        hooks.subscribed(&key, channel);
+    }
     let mut replies = vec![event(
         "pusher_internal:subscription_succeeded",
         Some(channel),
@@ -317,7 +333,12 @@ fn subscribe(session: &mut Session, request: &Subscription) -> Handled {
     if is_cache(channel) && !joined.already {
         replies.push(match joined.last {
             Some(last) => last,
-            None => encode(&json!({"event": "pusher:cache_miss", "channel": channel})),
+            None => {
+                if let Some(hooks) = hooks {
+                    hooks.cache_miss(&key, channel);
+                }
+                encode(&json!({"event": "pusher:cache_miss", "channel": channel}))
+            }
         });
     }
     Handled::Now(replies)
@@ -400,7 +421,13 @@ fn unsubscribe(session: &mut Session, channel: &str) {
         return;
     };
     let key = app.hub_key(channel);
+    if !session.is_subscribed(&key) {
+        return;
+    }
     session.leave(&key);
+    if let Some(hooks) = app.webhooks.as_ref() {
+        hooks.unsubscribed(&key, channel);
+    }
     if access(channel) == Access::Presence {
         leave_presence(&state, app, (&key, channel), session.conn);
     }
@@ -411,10 +438,14 @@ fn unsubscribe(session: &mut Session, channel: &str) {
 fn leave_presence(state: &AppState, app: &App, (key, channel): (&str, &str), conn: ConnId) {
     #[cfg(feature = "redis")]
     if let Some(cluster) = state.cluster.get() {
+        // The cluster sends member_removed when Redis says the user left.
         cluster.presence.leave(key, conn);
         return;
     }
-    app.presence.leave(&state.hub, (key, channel), conn);
+    let left = app.presence.leave(&state.hub, (key, channel), conn);
+    if let (Some(hooks), Some(user_id)) = (app.webhooks.as_ref(), left) {
+        hooks.member_removed(key, channel, &user_id);
+    }
 }
 
 /// Takes a connection that is going away off the hub channel `key`'s
@@ -424,6 +455,9 @@ pub(crate) fn release(state: &AppState, conn: ConnId, key: &str) {
         return;
     };
     if let Some(channel) = app.channel_of(key) {
+        if let Some(hooks) = app.webhooks.as_ref() {
+            hooks.unsubscribed(key, channel);
+        }
         if access(channel) == Access::Presence {
             leave_presence(state, app, (key, channel), conn);
         }
@@ -510,6 +544,15 @@ fn client_event(
         ));
     }
     let socket = client.socket;
+    if let Some(hooks) = app.webhooks.as_ref() {
+        hooks.client_event(
+            channel,
+            name,
+            &text,
+            app.socket_id(socket),
+            user_id.as_deref(),
+        );
+    }
     #[cfg(feature = "redis")]
     if let Some(cluster) = state.cluster.get() {
         // Numbered and delivered by every server, like an event from the

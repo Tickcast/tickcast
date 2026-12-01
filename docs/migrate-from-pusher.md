@@ -21,7 +21,7 @@ following before you start. They do not work on Tickcast yet.
 | If your application uses | Where to look |
 |---|---|
 | Encrypted channels (`private-encrypted-`) | Channel names in your code |
-| Webhooks (channel occupied or vacated, member added or removed, client events) | Pusher dashboard, App settings, Webhooks |
+| Channel occupied or vacated webhooks, with several Tickcast servers in a cluster | Pusher dashboard, App settings, Webhooks. Member, client event and cache miss webhooks do work |
 | User sign-in (`pusher.signin()`) or watchlists | Client code; `userAuthentication` options |
 | Channel information: `GET /apps/{id}/channels` or `/channels/{name}` (`getChannelInfo`, `get_channels_info` and the like) | Backend code. The users of a presence channel do work |
 | HTTP fallback transports (`xhr_streaming`, `xhr_polling`, `sockjs`) | Clients behind proxies that block WebSockets. Tickcast speaks WebSocket only |
@@ -168,6 +168,12 @@ pusher = Pusher::Client.new(app_id: app_id, key: key, secret: secret,
 
 Over HTTPS, drop the port and set TLS on (`useTLS: true`, `'scheme' =>
 'https'`, `ssl=True`, `use_tls: true`).
+
+If your Pusher app sends webhooks, give Tickcast the same endpoint with
+`--pusher-webhook-url` (Helm: `pusher.webhook.enabled` and
+`pusher.webhook.url`). The requests are signed
+with the same secret and look like Pusher's, so the endpoint's code stays as
+it is; see [Webhooks](pusher.md#webhooks).
 
 Your channel authorization endpoint (`/broadcasting/auth` in Laravel,
 `/pusher/auth` elsewhere) needs no change: with the same key and secret its

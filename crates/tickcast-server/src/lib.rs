@@ -19,10 +19,14 @@ mod ws;
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+/// How long shutdown waits for Pusher webhooks still to be sent.
+const WEBHOOK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub use config::Config;
 pub use state::AppState;
@@ -121,13 +125,29 @@ impl Server {
         }
 
         tokio::spawn(retention::sweep(state.clone(), config.sweep_period()));
+        tokio::spawn(pusher::webhook::run(state.clone()));
 
         tracing::info!(addr = %listener.local_addr()?, "tickcast listening");
         let router = http::router(state.clone());
         let stop = async move {
             let _ = stopping.wait_for(|stop| *stop).await;
         };
-        accept::run(listener, router, state, stop).await;
+        accept::run(listener, router, state.clone(), stop).await;
+        // Every connection is gone; the channels they leave empty and the
+        // members who left with them are reported now, not after the delay.
+        if let Some(hooks) = state.pusher.as_ref().and_then(|app| app.webhooks.as_ref()) {
+            let flushed = async {
+                // WebSocket connections run in tasks of their own, and leave
+                // their channels before they stop being counted.
+                while state.connections.load(Ordering::Relaxed) > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                hooks.finish().await;
+            };
+            if tokio::time::timeout(WEBHOOK_GRACE, flushed).await.is_err() {
+                tracing::warn!("gave up on Pusher webhooks still waiting at shutdown");
+            }
+        }
         Ok(())
     }
 }

@@ -1145,3 +1145,353 @@ async fn client_events_are_held_to_the_payload_limit() {
         "a client event's data may be at most --max-payload-bytes"
     );
 }
+
+/// A backend's webhook endpoint: checks each request's signature and hands
+/// over its body. The first `fail_first` requests are answered with 500.
+struct Webhooks {
+    url: String,
+    bodies: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn webhook_receiver(fail_first: usize) -> Webhooks {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+
+    type Shared = (
+        tokio::sync::mpsc::UnboundedSender<Value>,
+        Arc<AtomicUsize>,
+        usize,
+    );
+    async fn receive(
+        State((bodies, attempts, fail_first)): State<Shared>,
+        headers: HeaderMap,
+        body: String,
+    ) -> StatusCode {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(header("x-pusher-key"), APP_KEY);
+        assert_eq!(
+            header("x-pusher-signature"),
+            sign(APP_SECRET, &body),
+            "signed like Pusher signs webhooks"
+        );
+        assert_eq!(header("content-type"), "application/json");
+        if attempts.fetch_add(1, Ordering::SeqCst) < fail_first {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        let _ = bodies.send(serde_json::from_str(&body).expect("body is JSON"));
+        StatusCode::OK
+    }
+
+    let (sender, bodies) = tokio::sync::mpsc::unbounded_channel();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let router = axum::Router::new()
+        .route("/hooks", axum::routing::post(receive))
+        .with_state((sender, attempts.clone(), fail_first));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("receiver binds");
+    let addr = listener.local_addr().expect("receiver address");
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Webhooks {
+        url: format!("http://{addr}/hooks"),
+        bodies,
+        attempts,
+    }
+}
+
+impl Webhooks {
+    /// The next request's body.
+    async fn next_body(&mut self) -> Value {
+        let body = tokio::time::timeout(Duration::from_secs(5), self.bodies.recv())
+            .await
+            .expect("a webhook arrives in time")
+            .expect("receiver is running");
+        assert!(body["time_ms"].as_u64().is_some(), "{body}");
+        body
+    }
+
+    /// The only event of the next request.
+    async fn next_event(&mut self) -> Value {
+        let body = self.next_body().await;
+        let events = body["events"].as_array().expect("events");
+        assert_eq!(events.len(), 1, "one event per request: {body}");
+        events[0].clone()
+    }
+}
+
+/// A Pusher server sending webhooks to `hooks`, with a short delay before
+/// `channel_vacated` and `member_removed`.
+async fn start_with_webhooks(hooks: &Webhooks, delay_ms: &str, extra: &[&str]) -> TestServer {
+    let mut args = vec![
+        "--pusher-webhook-url",
+        hooks.url.as_str(),
+        "--pusher-webhook-delay-ms",
+        delay_ms,
+    ];
+    args.extend_from_slice(extra);
+    start_pusher_with(&args).await
+}
+
+#[tokio::test]
+async fn webhooks_report_a_channel_occupied_and_vacated() {
+    let mut hooks = webhook_receiver(0).await;
+    let server = start_with_webhooks(&hooks, "200", &[]).await;
+    let (mut alice, _) = connect(server.addr).await;
+    let (mut bob, _) = connect(server.addr).await;
+
+    subscribe(&mut alice, "news", None).await;
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "channel_occupied", "channel": "news"})
+    );
+    // A second subscriber, and the first one leaving, change nothing.
+    subscribe(&mut bob, "news", None).await;
+    unsubscribe(&mut alice, "news").await;
+    expect_silence(&mut alice).await;
+
+    unsubscribe(&mut bob, "news").await;
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "channel_vacated", "channel": "news"})
+    );
+    subscribe(&mut bob, "sports", None).await;
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "channel_occupied", "channel": "sports"}),
+        "nothing else was sent in between"
+    );
+}
+
+#[tokio::test]
+async fn a_channel_occupied_again_within_the_delay_sends_no_webhook() {
+    let mut hooks = webhook_receiver(0).await;
+    let server = start_with_webhooks(&hooks, "500", &[]).await;
+    let (mut alice, _) = connect(server.addr).await;
+    subscribe(&mut alice, "news", None).await;
+    assert_eq!(hooks.next_event().await["name"], "channel_occupied");
+
+    // A page reload: the connection goes, and a new one subscribes again.
+    alice.close(None).await.expect("closes");
+    let (mut again, _) = connect(server.addr).await;
+    subscribe(&mut again, "news", None).await;
+    unsubscribe(&mut again, "news").await;
+
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "channel_vacated", "channel": "news"}),
+        "no vacated and occupied for the reload"
+    );
+    subscribe(&mut again, "sports", None).await;
+    assert_eq!(hooks.next_event().await["channel"], "sports");
+}
+
+#[tokio::test]
+async fn webhooks_report_members_added_and_removed() {
+    let mut hooks = webhook_receiver(0).await;
+    let events = ["--pusher-webhook-events", "member_added,member_removed"];
+    let server = start_with_webhooks(&hooks, "200", &events).await;
+    let (mut phone, phone_socket) = connect(server.addr).await;
+    let (mut laptop, laptop_socket) = connect(server.addr).await;
+
+    join_presence(&mut phone, &phone_socket, "presence-room", "1").await;
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "member_added", "channel": "presence-room", "user_id": "1"})
+    );
+    // The same user on a second connection is the same member.
+    join_presence(&mut laptop, &laptop_socket, "presence-room", "1").await;
+    unsubscribe(&mut phone, "presence-room").await;
+    expect_silence(&mut phone).await;
+
+    laptop.close(None).await.expect("closes");
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "member_removed", "channel": "presence-room", "user_id": "1"})
+    );
+    join_presence(&mut phone, &phone_socket, "presence-room", "2").await;
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "member_added", "channel": "presence-room", "user_id": "2"}),
+        "nothing else was sent in between"
+    );
+}
+
+#[tokio::test]
+async fn a_member_back_within_the_delay_sends_no_webhook() {
+    let mut hooks = webhook_receiver(0).await;
+    let events = ["--pusher-webhook-events", "member_added,member_removed"];
+    let server = start_with_webhooks(&hooks, "500", &events).await;
+    let (mut alice, alice_socket) = connect(server.addr).await;
+    join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    assert_eq!(hooks.next_event().await["name"], "member_added");
+
+    alice.close(None).await.expect("closes");
+    let (mut again, again_socket) = connect(server.addr).await;
+    join_presence(&mut again, &again_socket, "presence-room", "1").await;
+    unsubscribe(&mut again, "presence-room").await;
+
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "member_removed", "channel": "presence-room", "user_id": "1"}),
+        "no removed and added for the reconnection"
+    );
+}
+
+#[tokio::test]
+async fn webhooks_report_client_events_and_cache_misses() {
+    let mut hooks = webhook_receiver(0).await;
+    let extra = [
+        "--pusher-client-events",
+        "--pusher-webhook-events",
+        "client_event,cache_miss",
+    ];
+    let server = start_with_webhooks(&hooks, "200", &extra).await;
+    let (mut alice, alice_socket) = connect(server.addr).await;
+    let (mut bob, bob_socket) = connect(server.addr).await;
+    join_presence(&mut alice, &alice_socket, "presence-room", "1").await;
+    join_presence(&mut bob, &bob_socket, "presence-room", "2").await;
+
+    send(
+        &mut bob,
+        json!({"event": "client-wave", "channel": "presence-room", "data": {"x": 1}}),
+    )
+    .await;
+    assert_eq!(
+        hooks.next_event().await,
+        json!({
+            "name": "client_event",
+            "channel": "presence-room",
+            "event": "client-wave",
+            "data": "{\"x\":1}",
+            "socket_id": bob_socket,
+            "user_id": "2",
+        })
+    );
+
+    subscribe(&mut alice, "cache-scores", None).await;
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "cache_miss", "channel": "cache-scores"})
+    );
+    // A crowd meeting the same empty channel at once is one miss.
+    subscribe(&mut bob, "cache-scores", None).await;
+    send(
+        &mut alice,
+        json!({"event": "client-wave", "channel": "presence-room", "data": "hi"}),
+    )
+    .await;
+    let next = hooks.next_event().await;
+    assert_eq!(next["name"], "client_event", "no second cache_miss: {next}");
+    assert_eq!(next["data"], "hi");
+}
+
+#[tokio::test]
+async fn a_webhook_the_receiver_fails_is_sent_again() {
+    let mut hooks = webhook_receiver(1).await;
+    let server = start_with_webhooks(&hooks, "200", &[]).await;
+    let (mut alice, _) = connect(server.addr).await;
+    subscribe(&mut alice, "news", None).await;
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "channel_occupied", "channel": "news"})
+    );
+    assert_eq!(
+        hooks.attempts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "refused once, then sent again"
+    );
+}
+
+#[tokio::test]
+async fn batch_webhooks_carry_several_events() {
+    let mut hooks = webhook_receiver(0).await;
+    let extra = [
+        "--pusher-webhook-batch",
+        "--pusher-webhook-events",
+        "channel_vacated",
+    ];
+    let server = start_with_webhooks(&hooks, "200", &extra).await;
+    let (mut alice, _) = connect(server.addr).await;
+    for channel in ["a", "b", "c"] {
+        subscribe(&mut alice, channel, None).await;
+    }
+    alice.close(None).await.expect("closes");
+
+    let body = hooks.next_body().await;
+    let mut channels: Vec<&str> = body["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| event["channel"].as_str().expect("channel"))
+        .collect();
+    channels.sort_unstable();
+    assert_eq!(channels, ["a", "b", "c"], "one request: {body}");
+}
+
+#[tokio::test]
+async fn shutdown_sends_the_webhooks_still_waiting_for_their_delay() {
+    let mut hooks = webhook_receiver(0).await;
+    let server = start_with_webhooks(&hooks, "600000", &[]).await;
+    let (mut alice, _) = connect(server.addr).await;
+    subscribe(&mut alice, "news", None).await;
+    assert_eq!(hooks.next_event().await["name"], "channel_occupied");
+
+    // The client answers the server's close, as clients do.
+    tokio::spawn(async move { while let Some(Ok(_)) = alice.next().await {} });
+    drop(server);
+    assert_eq!(
+        hooks.next_event().await,
+        json!({"name": "channel_vacated", "channel": "news"})
+    );
+}
+
+#[test]
+fn webhook_settings_are_checked() {
+    let config = |extra: &[&str]| {
+        let mut argv = vec![
+            "tickcast",
+            "--dev",
+            "--pusher-app-id",
+            APP_ID,
+            "--pusher-app-key",
+            APP_KEY,
+            "--pusher-app-secret",
+            APP_SECRET,
+        ];
+        argv.extend_from_slice(extra);
+        Config::try_parse_from(argv).map_err(|error| error.to_string())
+    };
+    let valid =
+        |extra: &[&str]| config(extra).and_then(|c| c.validate().map_err(|e| e.to_string()));
+
+    assert!(valid(&["--pusher-webhook-url", "https://app.example.com/hooks"]).is_ok());
+    assert!(valid(&["--pusher-webhook-url", "app.example.com/hooks"]).is_err());
+    assert!(
+        config(&["--pusher-webhook-events", "member_added,channel_occupid"]).is_err(),
+        "an unknown event name is refused"
+    );
+    let cluster = [
+        "--pusher-webhook-url",
+        "http://app/hooks",
+        "--cluster-redis-url",
+        "redis://127.0.0.1:1",
+    ];
+    assert!(valid(&cluster).is_ok(), "the default leaves occupancy out");
+    let mut occupancy = cluster.to_vec();
+    occupancy.extend(["--pusher-webhook-events", "channel_occupied"]);
+    let refused = valid(&occupancy).expect_err("not in a cluster yet");
+    assert!(refused.contains("not available in a cluster"), "{refused}");
+    let no_app = Config::try_parse_from(["tickcast", "--dev", "--pusher-webhook-url", "http://a/"])
+        .expect("parses");
+    assert!(no_app.validate().is_err(), "webhooks need the application");
+}
