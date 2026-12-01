@@ -9,3 +9,6 @@ CLAUDE.local.md
 
 # Output of bench/compare.sh.
 bench-results*.jsonl
+
+# Binaries staged for Dockerfile.release.
+/dist

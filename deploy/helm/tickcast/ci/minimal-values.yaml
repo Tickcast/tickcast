@@ -1,0 +1,4 @@
+# The smallest production install: secrets given as values.
+auth:
+  jwtSecret: test-jwt-secret
+  apiKey: test-api-key

@@ -5,3 +5,6 @@ target
 docs
 *.md
 **/node_modules
+clients
+compat
+deploy

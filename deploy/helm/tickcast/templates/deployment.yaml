@@ -1,0 +1,136 @@
+{{- $secret := include "tickcast.secretName" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tickcast.fullname" . }}
+  labels:
+    {{- include "tickcast.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "tickcast.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- if include "tickcast.createSecret" . }}
+        # Restarts the pods when the settings in the Secret change.
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "tickcast.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tickcast
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: TICKCAST_LISTEN
+              value: "0.0.0.0:8080"
+            {{- if .Values.auth.dev }}
+            - name: TICKCAST_DEV
+              value: "true"
+            {{- end }}
+            {{- if or .Values.auth.jwtSecret .Values.auth.existingSecret }}
+            - name: TICKCAST_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: jwt-secret
+                  # In development mode the key may be left out.
+                  optional: {{ .Values.auth.dev }}
+            {{- end }}
+            {{- if or .Values.auth.apiKey .Values.auth.existingSecret }}
+            - name: TICKCAST_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: api-key
+                  optional: {{ .Values.auth.dev }}
+            {{- end }}
+            {{- if .Values.redis.enabled }}
+            - name: TICKCAST_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: redis-url
+            - name: TICKCAST_REDIS_PREFIX
+              value: {{ .Values.redis.prefix | quote }}
+            {{- end }}
+            {{- if .Values.pusher.enabled }}
+            - name: TICKCAST_PUSHER_APP_ID
+              value: {{ .Values.pusher.appId | quote }}
+            - name: TICKCAST_PUSHER_APP_KEY
+              value: {{ .Values.pusher.appKey | quote }}
+            - name: TICKCAST_PUSHER_APP_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: pusher-app-secret
+            - name: TICKCAST_PUSHER_MAX_CONNECTIONS
+              value: {{ .Values.pusher.maxConnections | int64 | quote }}
+            - name: TICKCAST_PUSHER_MAX_CHANNELS
+              value: {{ .Values.pusher.maxChannels | int64 | quote }}
+            {{- end }}
+            {{- range $name, $value := .Values.env }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 6
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,29 @@
+Tickcast is running as {{ include "tickcast.fullname" . }} in {{ .Release.Namespace }}.
+
+Inside the cluster:
+  WebSocket   ws://{{ include "tickcast.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/v1/ws
+  Publish     http://{{ include "tickcast.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/v1/publish
+  Metrics     http://{{ include "tickcast.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/metrics
+{{- if .Values.pusher.enabled }}
+  Pusher API  http://{{ include "tickcast.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/apps/{{ .Values.pusher.appId }}/events
+{{- end }}
+{{- if .Values.ingress.enabled }}
+
+From outside, through the ingress:
+{{- range .Values.ingress.hosts }}
+  wss://{{ .host }}/v1/ws
+{{- end }}
+{{- end }}
+{{- if .Values.auth.dev }}
+
+WARNING: auth.dev is on. Anyone who can reach the server can connect and publish.
+{{- end }}
+{{- if gt (int .Values.replicaCount) 1 }}
+
+{{ .Values.replicaCount }} replicas: publish through Redis only. A message sent to the
+HTTP API reaches only the clients of the one replica that received it.
+{{- end }}
+
+Check it from your machine, with the repository's smoke test:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "tickcast.fullname" . }} 8080:{{ .Values.service.port }}
+  TICKCAST_JWT_SECRET=... TICKCAST_API_KEY=... node deploy/smoke.mjs http://127.0.0.1:8080

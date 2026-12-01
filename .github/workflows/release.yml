@@ -1,6 +1,7 @@
 name: Release
 
-# Pushing a tag like v0.1.0 builds the binaries and publishes a GitHub release.
+# Pushing a tag like v0.1.0 builds the binaries, publishes a GitHub release
+# and a container image for amd64 and arm64 at ghcr.io/tickcast/tickcast.
 on:
   push:
     tags: ["v*.*.*"]
@@ -59,6 +60,58 @@ jobs:
             tickcast-*.tar.gz
             tickcast-*.tar.gz.sha256
 
+  image:
+    name: publish container image
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/tickcast/tickcast
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: archives
+          pattern: "*-unknown-linux-gnu"
+          merge-multiple: true
+      # The image is assembled from the binaries built above, so it is the
+      # same code as the release archives and needs no emulation for arm64.
+      - name: Unpack the Linux binaries for Dockerfile.release
+        run: |
+          for pair in x86_64:amd64 aarch64:arm64; do
+            target="${pair%%:*}-unknown-linux-gnu"
+            arch="${pair##*:}"
+            name="tickcast-$GITHUB_REF_NAME-$target"
+            (cd archives && shasum -a 256 -c "$name.tar.gz.sha256")
+            mkdir -p "dist/$arch"
+            tar -xzf "archives/$name.tar.gz" -C "dist/$arch" --strip-components=1 "$name/tickcast"
+          done
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # v1.2.3 is tagged 1.2.3, 1.2 and latest; a pre-release only with its
+      # own version.
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
   publish:
     name: publish GitHub release
     needs: build
@@ -78,6 +131,9 @@ jobs:
             printing { print }
           ' CHANGELOG.md > notes.md
           test -s notes.md
+          printf '\n### Container image\n\n```sh\ndocker pull %s:%s\n```\n' "$IMAGE" "$version" >> notes.md
+        env:
+          IMAGE: ghcr.io/tickcast/tickcast
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}

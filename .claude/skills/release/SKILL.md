@@ -17,7 +17,9 @@ number with the user before step 6.
 1. **Pick the version** (see `versioning.md` in this folder).
 2. **Start clean**: on `main`, up to date, `git status` empty, CI green on
    the latest commit (`gh run list --branch main --limit 1`).
-3. **Bump** `version` under `[workspace.package]` in the root `Cargo.toml`
+3. **Bump** `appVersion` in `deploy/helm/tickcast/Chart.yaml` to the new
+   version, and the chart's own `version` if anything in the chart changed.
+   Then bump `version` under `[workspace.package]` in the root `Cargo.toml`
    and the two `tickcast-*` versions under `[workspace.dependencies]`.
    Run `cargo check --workspace` so `Cargo.lock` follows.
 4. **Changelog**: rename "Unreleased" content into `## [X.Y.Z] - YYYY-MM-DD`,
@@ -31,7 +33,11 @@ number with the user before step 6.
    git push origin main vX.Y.Z
    ```
 7. **Watch**: `gh run watch` on the Release workflow, then check
-   `gh release view vX.Y.Z` lists three archives with checksums.
+   `gh release view vX.Y.Z` lists three archives with checksums, and that
+   `docker manifest inspect ghcr.io/tickcast/tickcast:X.Y.Z` lists amd64 and
+   arm64. After the first release with an image, the package on GitHub
+   starts private: an organisation owner makes it public once, in the
+   package's settings.
 
 ## If the workflow fails
 

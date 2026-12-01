@@ -52,6 +52,15 @@ cargo build --release
 ./target/release/tickcast --dev
 ```
 
+Or in a container, and on Kubernetes with the Helm chart in
+[deploy/helm/tickcast](deploy/helm/tickcast); [docs/deploy.md](docs/deploy.md)
+covers both:
+
+```sh
+docker build -t tickcast .
+docker run --rm -p 8080:8080 tickcast --dev
+```
+
 Subscribe (any WebSocket client; this uses [websocat](https://github.com/vi/websocat)):
 
 ```sh
@@ -259,7 +268,10 @@ compat/pusher      Pusher's own libraries run against the server.
 docs/protocol.md   Protocol specification.
 docs/pusher.md     Pusher compatibility: what is covered and how to use it.
 docs/benchmarks.md Comparison with other gateways, and how to reproduce it.
+docs/deploy.md     Running it in containers and on Kubernetes.
 bench/compare.sh   Script that runs the comparison.
+deploy/helm        Helm chart.
+deploy/smoke.mjs   End-to-end check of a running server.
 ```
 
 ## Roadmap

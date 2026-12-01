@@ -1,0 +1,105 @@
+# Tickcast keeps every channel in the memory of its process. Each replica is
+# therefore a separate server: a message published to one replica reaches only
+# the clients connected to that replica. More than one replica works only when
+# every message is published through Redis, which every replica reads; the
+# chart refuses `replicaCount` above 1 without `redis.enabled`.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/tickcast/tickcast
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+auth:
+  # Development mode: clients connect without a token and the publish API is
+  # open. Never in production.
+  dev: false
+  # HS256 secret that verifies client connection tokens, and the bearer key
+  # of the publish API. Given here, they are put into a Secret the chart
+  # creates. In production prefer `existingSecret`.
+  jwtSecret: ""
+  apiKey: ""
+  # A Secret you manage, with the keys `jwt-secret` and `api-key`, and
+  # `redis-url` and `pusher-app-secret` when those features are on.
+  existingSecret: ""
+
+redis:
+  # Read messages from Redis pub/sub as well as from the HTTP API.
+  enabled: false
+  # redis://host:6379, or `redis-url` in `auth.existingSecret`.
+  url: ""
+  prefix: "tickcast:"
+
+pusher:
+  # Speak the Pusher protocol too. Read docs/pusher.md before exposing it:
+  # Pusher clients connect without a token.
+  enabled: false
+  appId: ""
+  appKey: ""
+  # Or `pusher-app-secret` in `auth.existingSecret`.
+  appSecret: ""
+  maxConnections: 0
+  maxChannels: 500000
+
+# Any other setting, by its environment variable. `tickcast --help` and the
+# README list them all.
+env: {}
+#  TICKCAST_MAX_CONNECTIONS: "100000"
+#  TICKCAST_SLOW_CONSUMER: conflate
+#  TICKCAST_CHANNEL_BUFFER: "256"
+#  TICKCAST_BUFFER_IDLE_CHANNELS: "true"
+
+podAnnotations: {}
+podLabels: {}
+
+resources: {}
+#  requests:
+#    cpu: "1"
+#    memory: 512Mi
+#  limits:
+#    memory: 1Gi
+
+# Seconds Kubernetes waits after asking a pod to stop. Tickcast closes every
+# connection at once, with code 1001, so clients reconnect to another pod;
+# this only bounds how long it may take to flush them.
+terminationGracePeriodSeconds: 30
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+
+# Exposes the client endpoints only. The publish API, the Pusher HTTP API and
+# /metrics stay reachable inside the cluster through the Service, which is
+# where backends and Prometheus should use them from.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: realtime.example.com
+  tls: []
+  #  - secretName: realtime-tls
+  #    hosts:
+  #      - realtime.example.com
+
+metrics:
+  serviceMonitor:
+    # Needs the Prometheus Operator's ServiceMonitor resource.
+    enabled: false
+    interval: 30s
+    labels: {}
+
+podDisruptionBudget:
+  enabled: false
+  maxUnavailable: 1
