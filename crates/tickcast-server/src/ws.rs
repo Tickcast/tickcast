@@ -235,7 +235,13 @@ async fn run(socket: &mut WebSocket, session: &mut Session) -> End {
             incoming = socket.recv() => {
                 alive = true;
                 let replies = match incoming {
-                    Some(Ok(Message::Text(text))) => session.handle(text.as_str()),
+                    Some(Ok(Message::Text(text))) => match session.handle(text.as_str()) {
+                        Handled::Now(replies) => replies,
+                        // Boxed, so that a connection carries the wait's
+                        // state only while it waits.
+                        #[cfg(feature = "redis")]
+                        Handled::Later(waiting) => Box::pin(waiting.finish(session)).await,
+                    },
                     Some(Ok(Message::Binary(_))) => session.refuse_binary(),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => Vec::new(),
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return End::PeerGone,
@@ -312,6 +318,15 @@ where
         }
         bounded!(socket.flush())
     }
+}
+
+/// What handling a client frame came to.
+pub(crate) enum Handled {
+    /// The frames to send back.
+    Now(Vec<Frame>),
+    /// A Pusher presence subscription that has to wait for the cluster.
+    #[cfg(feature = "redis")]
+    Later(Box<pusher::socket::ClusterJoin>),
 }
 
 /// Why a connection could not be subscribed to a channel.
@@ -391,10 +406,10 @@ impl Session {
         }
     }
 
-    /// Handles one client text frame and returns the frames to send back.
-    fn handle(&mut self, text: &str) -> Vec<Frame> {
+    /// Handles one client text frame.
+    fn handle(&mut self, text: &str) -> Handled {
         match self.dialect {
-            Dialect::Native(_) => native::handle(self, text),
+            Dialect::Native(_) => Handled::Now(native::handle(self, text)),
             Dialect::Pusher(_) => pusher::socket::handle(self, text),
         }
     }
@@ -497,7 +512,11 @@ impl Session {
             };
             let hub = &self.state.hub;
             more |= match hub.drain(subscription, FRAMES_PER_TURN, &mut push) {
-                Err(DrainError::Renumbered) if !numbers_matter => {
+                // A presence channel's member list is not true across a
+                // renumbering; the client reconnects for a fresh one.
+                Err(DrainError::Renumbered)
+                    if !numbers_matter && !subscription.requires_every_frame() =>
+                {
                     hub.rebase(subscription);
                     hub.drain(subscription, FRAMES_PER_TURN, &mut push)?
                 }
@@ -535,6 +554,15 @@ impl Session {
     /// Whether the connection is subscribed to the hub channel called `key`.
     pub(crate) fn is_subscribed(&self, key: &str) -> bool {
         self.position(key).is_some()
+    }
+
+    /// Moves the subscription to the hub channel called `key` past message
+    /// `seq` of `epoch`; see [`Subscription::skip_to`].
+    #[cfg(feature = "redis")]
+    pub(crate) fn skip_to(&mut self, key: &str, epoch: u64, seq: u64) {
+        if let Some(existing) = self.position(key) {
+            self.subscriptions[existing].skip_to(epoch, seq);
+        }
     }
 
     /// Makes the hub channel called `key`, which the connection is subscribed

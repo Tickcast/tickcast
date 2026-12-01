@@ -105,7 +105,9 @@ How it works: a replica that accepts a message has a script in Redis give
 it the channel's next sequence number, keep it as the channel's last value and
 broadcast it to every replica, in one atomic step. Every replica, the one that
 accepted it included, delivers it from that broadcast. See
-`crates/tickcast-server/src/cluster.rs` for the details.
+`crates/tickcast-server/src/cluster/` for the details. Pusher presence
+channels keep their members in Redis too; [docs/pusher.md](pusher.md#in-a-cluster)
+says how replicas that stop are cleaned up after.
 
 What it costs and needs:
 
@@ -113,6 +115,7 @@ What it costs and needs:
   more, and is refused with HTTP 503 while Redis cannot be reached. Clients
   stay connected meanwhile, and the replicas reconnect by themselves when
   Redis is back.
+- **Redis 7 or later.** The cluster's scripts read Redis's clock.
 - **Use a Redis that keeps its data**, with persistence or a managed service.
   If Redis loses data anyway, or comes back from an older copy, the cluster
   protects the numbering:

@@ -216,8 +216,7 @@ realtime.subscribe("scores", (message) => console.log(message.data));
 `--pusher-app-key` and `--pusher-app-secret`, and `pusher-js`, Laravel Echo
 and Pusher's server libraries connect to it as they do to Pusher. Public,
 private, presence and cache channels, client events and the events API are
-covered; presence channels and client events work on a single server for
-now, not yet in a cluster. [docs/pusher.md](docs/pusher.md) has the
+covered, on one server or a cluster. [docs/pusher.md](docs/pusher.md) has the
 details, including what to set before exposing it, since Pusher clients
 connect without a token. CI runs Pusher's own libraries against the server.
 
@@ -251,6 +250,7 @@ Every flag has an environment variable. `tickcast --help` is the full reference.
 | `--redis-prefix` | `TICKCAST_REDIS_PREFIX` | `tickcast:` | Redis channel prefix to forward |
 | `--cluster-redis-url` | `TICKCAST_CLUSTER_REDIS_URL` | none | Share channels with every server given the same Redis and prefix |
 | `--cluster-prefix` | `TICKCAST_CLUSTER_PREFIX` | `tickcast:cluster:` | Prefix of the cluster's Redis keys |
+| `--cluster-client-event-backlog` | `TICKCAST_CLUSTER_CLIENT_EVENT_BACKLOG` | `10000` | Pusher client events a server holds for the cluster's Redis at once; more are dropped |
 | `--pusher-app-id` | `TICKCAST_PUSHER_APP_ID` | none | With the next two, turns on Pusher compatibility |
 | `--pusher-app-key` | `TICKCAST_PUSHER_APP_KEY` | none | Key Pusher clients connect with |
 | `--pusher-app-secret` | `TICKCAST_PUSHER_APP_SECRET` | none | Secret that signs Pusher API requests and private channels |
@@ -299,7 +299,6 @@ deploy/smoke.mjs   End-to-end check of a running server.
 
 - Longer history: recovery beyond the channel buffer and across restarts.
 - Delta compression for JSON payloads.
-- Pusher presence channels and client events in a cluster.
 - Clustering on sharded Redis Cluster, and Redis pub/sub publishing in a cluster.
 - Client SDKs for Swift and Kotlin.
 - Benchmarks on dedicated hardware with the load generator on its own machine.

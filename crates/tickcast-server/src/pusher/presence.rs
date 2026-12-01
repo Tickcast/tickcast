@@ -62,7 +62,7 @@ pub(crate) struct Joining {
 }
 
 /// What a channel's member list may grow to.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
     /// Users on the channel.
     pub(crate) members: usize,
@@ -115,6 +115,69 @@ impl Joining {
             info: data.user_info,
         })
     }
+
+    /// One that was parsed before, from its parts.
+    #[cfg(feature = "redis")]
+    pub(crate) fn from_parts(user_id: Box<str>, info: Option<Box<RawValue>>) -> Self {
+        Self { user_id, info }
+    }
+
+    #[cfg(feature = "redis")]
+    pub(crate) fn into_parts(self) -> (Box<str>, Option<Box<RawValue>>) {
+        (self.user_id, self.info)
+    }
+
+    #[cfg(feature = "redis")]
+    pub(crate) fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
+    #[cfg(feature = "redis")]
+    pub(crate) fn info(&self) -> Option<&RawValue> {
+        self.info.as_deref()
+    }
+}
+
+/// The `pusher_internal:subscription_succeeded` frame listing `members`, as
+/// pairs of user id and `user_info`.
+pub(crate) fn list_frame<'a>(
+    channel: &str,
+    members: impl ExactSizeIterator<Item = (&'a str, Option<&'a RawValue>)>,
+) -> Frame {
+    let mut list = Members {
+        ids: Vec::with_capacity(members.len()),
+        hash: HashMap::with_capacity(members.len()),
+        count: members.len(),
+    };
+    for (id, info) in members {
+        list.ids.push(id);
+        list.hash.insert(id, info);
+    }
+    let data = encode(&Snapshot { presence: list });
+    super::frame("pusher_internal:subscription_succeeded", channel, &data)
+}
+
+#[cfg(any(feature = "redis", test))]
+/// What user `user_id` adds to the member list of `channel` at most, in
+/// bytes of the frame, and how many bytes the members of a list may take
+/// in all under `limits`. JSON escapes each character on its own, so a
+/// member's share of the frame does not depend on the others.
+pub(crate) fn member_bytes(
+    channel: &str,
+    user_id: &str,
+    info: Option<&RawValue>,
+    limits: Limits,
+) -> (usize, usize) {
+    let id = encode(&user_id);
+    let info = info.map_or("null", RawValue::get);
+    // Its id in `ids` and its entry in `hash`, with a comma after each,
+    // escaped as they are inside the frame's `data` string.
+    let share = encode(&format!("{id},{id}:{info},"))
+        .len()
+        .saturating_sub(2);
+    // The list with nobody on it, and room for the count's digits.
+    let empty = list_frame(channel, std::iter::empty()).len() + 20;
+    (share, limits.list_bytes.saturating_sub(empty))
 }
 
 /// `data` of `pusher_internal:subscription_succeeded` on a presence channel.
@@ -143,17 +206,11 @@ impl Roster {
         if let Some(list) = &self.list {
             return list.clone();
         }
-        let mut members = Members {
-            ids: Vec::with_capacity(self.members.len()),
-            hash: HashMap::with_capacity(self.members.len()),
-            count: self.members.len(),
-        };
-        for (id, member) in &self.members {
-            members.ids.push(id);
-            members.hash.insert(id, member.info.as_deref());
-        }
-        let data = encode(&Snapshot { presence: members });
-        let list = super::frame("pusher_internal:subscription_succeeded", channel, &data);
+        let members = self
+            .members
+            .iter()
+            .map(|(id, member)| (&**id, member.info.as_deref()));
+        let list = list_frame(channel, members);
         self.list = Some(list.clone());
         list
     }
@@ -464,6 +521,39 @@ mod tests {
         );
         assert!(matches!(refused, Err(Refused::Subscribe("hub refused"))));
         assert!(presence.channels.is_empty());
+    }
+
+    #[test]
+    fn a_members_share_of_the_list_adds_up_to_the_list() {
+        let limits = ROOMY;
+        let infos = [
+            r#"{"name":"A \"quoted\" name"}"#,
+            "null",
+            r#"{"emoji":"🙂"}"#,
+        ];
+        let members: Vec<(String, Option<Box<RawValue>>)> = infos
+            .iter()
+            .enumerate()
+            .map(|(n, info)| {
+                let info = (*info != "null")
+                    .then(|| RawValue::from_string((*info).to_owned()).expect("JSON"));
+                (format!("user-{n}\\/"), info)
+            })
+            .collect();
+        let shares: usize = members
+            .iter()
+            .map(|(id, info)| member_bytes("presence-room", id, info.as_deref(), limits).0)
+            .sum();
+        let (_, budget) = member_bytes("presence-room", "x", None, limits);
+        let empty = list_frame("presence-room", std::iter::empty()).len();
+        let list = list_frame(
+            "presence-room",
+            members
+                .iter()
+                .map(|(id, info)| (id.as_str(), info.as_deref())),
+        );
+        assert!(list.len() <= empty + shares, "the shares cover the list");
+        assert_eq!(budget, limits.list_bytes - empty - 20);
     }
 
     #[test]

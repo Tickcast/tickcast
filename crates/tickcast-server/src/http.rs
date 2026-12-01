@@ -257,6 +257,12 @@ async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
                 "Messages from the cluster numbered below what this server had delivered.",
                 cluster.stale_messages(),
             ),
+            (
+                "tickcast_cluster_client_events_dropped_total",
+                "counter",
+                "Pusher client events this server could not hand to the cluster's Redis.",
+                cluster.presence.dropped_events(),
+            ),
         ]
     });
     #[cfg(not(feature = "redis"))]

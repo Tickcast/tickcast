@@ -106,9 +106,9 @@ application's id, key and secret.
 | `POST /apps/{id}/batch_events` | Yes, up to 10 events, all or none |
 | Request signing (`auth_key`, `auth_timestamp`, `body_md5`, `auth_signature`) | Yes, timestamps within 10 minutes |
 | `socket_id`, to keep an event from the connection that caused it | Yes |
-| Presence channels (`presence-`) | Yes, on a single server; see below |
+| Presence channels (`presence-`) | Yes, also in a cluster; see below |
 | `GET /apps/{id}/channels/{channel}/users` | Yes |
-| Client events (`client-...`) | Yes, with `--pusher-client-events`, on a single server |
+| Client events (`client-...`) | Yes, with `--pusher-client-events`, also in a cluster |
 | Presence cache channels (`presence-cache-`) | No. The subscription is refused with `pusher:subscription_error` |
 | Encrypted channels (`private-encrypted-`) | No |
 | User sign-in (`pusher:signin`), watchlists | No |
@@ -218,12 +218,38 @@ batch, is checked in full before anything is sent, but if the cluster's Redis
 goes away halfway through, the answer is 503 and the events already sent stay
 sent. Retrying the request can then deliver those twice.
 
-**Presence channels and client events are not shared between servers yet,**
-so a cluster refuses them rather than give each server's clients a
-different picture: a presence subscription gets `pusher:subscription_error`
-of type `UnsupportedChannel`, a client event gets `pusher:error`, and the
-users endpoint answers 501. Run a single server for applications that need
-them for now.
+**Presence channels are shared too.** A channel's members are kept in
+Redis, so every client sees the same list whichever server it is on, a user
+connected to two servers is one member, and the users endpoint of any
+server answers for all of them. Member events are numbered with the
+channel's other events and delivered by every server.
+
+- **A server that stops** without taking its connections off, because it
+  crashed or was killed, is noticed by the others when it has missed five
+  heartbeats (10 seconds by default). They take its connections off, and the
+  members who leave with them are announced. A server restarted in a rolling
+  deploy is the same case. Its clients reconnect to the other servers right
+  away, so a user who is back before the 10 seconds are up is never shown as
+  having left.
+- **Redis losing data**, or a server taken for dead while it was only cut
+  off, is repaired by each server on its next heartbeat: it puts back the
+  connections it has and drops the ones Redis holds for it beyond them.
+  Clients may then be told of a member they already have.
+- **When the bus is lost and followed again**, or a channel's numbering
+  starts over, presence clients are disconnected, since their member list
+  may have missed a change. `pusher-js` reconnects and gets a fresh one.
+- **Joining takes a round trip to Redis**, as publishing does. While Redis is
+  unavailable, presence subscriptions are refused with
+  `pusher:subscription_error` of type `Unavailable` and client events are
+  dropped.
+
+**Client events** go through Redis like events from the API, and reach the
+channel's subscribers on every server except the sender. One server sends
+the client events and member changes of its connections to Redis in order.
+Client events waiting for Redis are capped at
+`--cluster-client-event-backlog` (10,000) per server; further ones are
+dropped while Redis is slow or away, and counted in
+`tickcast_cluster_client_events_dropped_total`.
 
 ## Pusher and Tickcast channels are separate
 

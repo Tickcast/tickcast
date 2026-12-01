@@ -68,12 +68,20 @@ docker run --rm -v "$PWD":/work -v tickcast-cargo:/usr/local/cargo/registry \
    subscription's cursor, and writes the batch in one flush. A subscriber
    that fell behind meets the slow-consumer policy there, not at publish.
 
-In a cluster (`--cluster-redis-url`, `cluster.rs`) step 2 moves: the API hands
+In a cluster (`--cluster-redis-url`, `cluster/mod.rs`) step 2 moves: the API hands
 the message to a Lua script in Redis that numbers it, stores it as the last
 value and broadcasts it; every server, the publishing one included, applies
 it from the bus with `Hub::publish_sequenced`. The hub then never numbers a
 channel itself (`HubConfig::external_sequence`), and a channel it knows only
 by name has epoch 0. Cluster tests need `TICKCAST_TEST_REDIS`.
+
+Pusher presence members live in Redis in a cluster (`cluster/presence.rs`),
+and on a single server in `pusher/presence.rs`. Either way a joining
+connection subscribes to the hub before it takes the member list, presence
+channels never skip frames (`Subscription::require_every_frame`), and in a
+cluster the subscription skips to the position the list is true at
+(`Subscription::skip_to`). Joins, leaves and client events of one server go
+to Redis through one ordered queue.
 
 ## Rules that are easy to break
 

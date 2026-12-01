@@ -28,6 +28,10 @@
 //!
 //! The server takes connections only once it has been through step 4 once,
 //! and reports itself not ready (`/readyz`) whenever it is not at step 5.
+//!
+//! Pusher presence channels and client events are in [`presence`].
+
+pub(crate) mod presence;
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -66,7 +70,9 @@ const EPOCH_MASK: u64 = (1 << 53) - 1;
 /// broadcasts it, atomically.
 ///
 /// KEYS[1] is the channel's state: `e` its epoch, `s` the sequence number of
-/// its newest message, `l` that message if it is retained.
+/// its newest message, `l` that message if it is retained. KEYS[2] is the
+/// channel's presence members: while it exists the state does not expire,
+/// since members' lists depend on the numbering going on.
 /// ARGV: bus channel; epoch to use if the channel has none; the epoch and
 /// sequence number the publishing server holds for it (`0` if none), which
 /// the numbering never goes below; `1` to retain; key TTL in seconds (`0`
@@ -93,7 +99,9 @@ if ARGV[5] == '1' then
 else
   redis.call('HDEL', KEYS[1], 'l')
 end
-if ARGV[6] ~= '0' then
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  redis.call('PERSIST', KEYS[1])
+elseif ARGV[6] ~= '0' then
   redis.call('EXPIRE', KEYS[1], ARGV[6])
 end
 redis.call('PUBLISH', ARGV[1], epoch .. ' ' .. seq .. ' ' .. ARGV[7])
@@ -155,6 +163,9 @@ pub(crate) struct Wire<'a> {
     /// the Redis ignore it.
     #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
     pub(crate) a: Option<&'a str>,
+    /// Pusher: the user who sent a client event on a presence channel.
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    pub(crate) u: Option<&'a str>,
 }
 
 /// Why a message could not be published to the cluster.
@@ -208,6 +219,8 @@ pub(crate) struct Cluster {
     following: AtomicBool,
     /// New messages whose number the server already had.
     stale: AtomicU64,
+    /// Pusher presence channels and client events.
+    pub(crate) presence: presence::Presence,
 }
 
 impl Cluster {
@@ -224,6 +237,7 @@ impl Cluster {
         let connection = ConnectionManager::new_with_config(client.clone(), manager).await?;
         let epochs = RandomState::new();
         let prefix = &config.cluster_prefix;
+        let id = epochs.hash_one("server id");
         Ok(Self {
             client,
             connection,
@@ -233,11 +247,12 @@ impl Cluster {
             keys: format!("{prefix}c:"),
             key_ttl_secs: config.retain_ttl_secs,
             heartbeat: Duration::from_millis(config.cluster_heartbeat_ms),
-            id: epochs.hash_one("server id"),
+            id,
             epochs,
             minted: AtomicU64::new(0),
             following: AtomicBool::new(false),
             stale: AtomicU64::new(0),
+            presence: presence::Presence::new(prefix, id, config.cluster_client_event_backlog),
         })
     }
 
@@ -267,25 +282,61 @@ impl Cluster {
                 error.to_string(),
             ))
         })?;
+        self.publish_body(state, key, wire.r, body).await
+    }
+
+    /// An epoch for a channel that Redis has none for, should this publish
+    /// be its first.
+    fn candidate_epoch(&self) -> u64 {
         let minted = self.minted.fetch_add(1, Ordering::Relaxed);
-        let candidate = (self.epochs.hash_one(minted) & EPOCH_MASK).max(1);
+        (self.epochs.hash_one(minted) & EPOCH_MASK).max(1)
+    }
+
+    /// [`Cluster::publish`] for a message already encoded.
+    async fn publish_body(
+        &self,
+        state: &AppState,
+        key: &str,
+        retain: bool,
+        body: String,
+    ) -> Result<u64, Unavailable> {
+        let (keys, args) = self.publish_arguments(state, key, retain, body);
+        let mut invocation = self.publish.prepare_invoke();
+        for key in keys {
+            invocation.key(key);
+        }
+        for arg in args {
+            invocation.arg(arg);
+        }
+        let mut connection = self.connection.clone();
+        let (_epoch, seq): (u64, u64) = invocation.invoke_async(&mut connection).await?;
+        Ok(seq)
+    }
+
+    /// The keys and arguments of `PUBLISH_SCRIPT` for publishing `body` to
+    /// the hub channel `key`.
+    fn publish_arguments(
+        &self,
+        state: &AppState,
+        key: &str,
+        retain: bool,
+        body: String,
+    ) -> ([String; 2], [String; 7]) {
         // What this server has delivered: the numbering never goes below it,
         // and carries on from it if Redis lost the channel's state.
         let (known_epoch, known_seq) = state.hub.numbering(key).unwrap_or((0, 0));
-        let mut connection = self.connection.clone();
-        let (_epoch, seq): (u64, u64) = self
-            .publish
-            .key(self.key(key))
-            .arg(&self.bus)
-            .arg(candidate)
-            .arg(known_epoch)
-            .arg(known_seq)
-            .arg(if wire.r { "1" } else { "0" })
-            .arg(self.key_ttl_secs)
-            .arg(body)
-            .invoke_async(&mut connection)
-            .await?;
-        Ok(seq)
+        (
+            [self.key(key), self.presence.members_key(key)],
+            [
+                self.bus.clone(),
+                self.candidate_epoch().to_string(),
+                known_epoch.to_string(),
+                known_seq.to_string(),
+                if retain { "1" } else { "0" }.to_owned(),
+                self.key_ttl_secs.to_string(),
+                body,
+            ],
+        )
     }
 
     fn key(&self, channel: &str) -> String {
@@ -317,7 +368,16 @@ pub(crate) async fn follow(
 ) {
     let mut ready = Some(ready);
     let mut shutdown = state.shutdown.clone();
-    tokio::spawn(heartbeat(cluster.clone(), state.shutdown.clone()));
+    tokio::spawn(heartbeat(
+        state.clone(),
+        cluster.clone(),
+        state.shutdown.clone(),
+    ));
+    tokio::spawn(presence::run(
+        state.clone(),
+        cluster.clone(),
+        state.shutdown.clone(),
+    ));
     for run in 1u64.. {
         let ended = tokio::select! {
             ended = follow_once(&state, &cluster, run, &mut ready) => ended,
@@ -343,8 +403,13 @@ pub(crate) async fn follow(
 }
 
 /// Publishes this server's heartbeat on the bus until shutdown. Every
-/// server's follower hears it, which is how a silent bus is noticed.
-async fn heartbeat(cluster: Arc<Cluster>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+/// server's follower hears it, which is how a silent bus is noticed. It is
+/// also when presence connections of servers gone silent are cleaned up.
+async fn heartbeat(
+    state: Arc<AppState>,
+    cluster: Arc<Cluster>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let mut tick = tokio::time::interval(cluster.heartbeat);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let line = format!("~ {}", cluster.id);
@@ -360,6 +425,11 @@ async fn heartbeat(cluster: Arc<Cluster>, mut shutdown: tokio::sync::watch::Rece
             .arg(&line)
             .query_async(&mut connection)
             .await;
+        if state.pusher.is_some() {
+            if let Err(error) = presence::heartbeat(&state, &cluster).await {
+                tracing::debug!(%error, "cluster presence heartbeat failed");
+            }
+        }
     }
 }
 
@@ -402,6 +472,11 @@ async fn follow_once(
     let loaded = load(state, cluster).await?;
     let raised = reconcile(state, cluster, &loaded).await?;
     tracing::info!(channels = loaded.len(), raised, "cluster channels loaded");
+    // Redis may have lost presence connections while this server was not
+    // following, or this server missed taking some off.
+    if state.pusher.is_some() {
+        cluster.presence.resync();
+    }
 
     // 4. The marker: everything before it may repeat what the load covered.
     let marker = format!("! {} {run}", cluster.id).into_bytes();
@@ -632,7 +707,7 @@ fn apply_wire(
             // A socket id names the one connection, on the server that
             // issued it, that must not get the event.
             let except = wire.s.and_then(|socket_id| app.socket_of(socket_id));
-            let text = crate::pusher::frame(event, wire.c, &data);
+            let text = crate::pusher::frame_from(event, wire.c, &data, wire.u);
             Box::new(move |_seq| Published { text, except })
         }
     };
@@ -658,6 +733,7 @@ mod tests {
             e: None,
             s: None,
             a: None,
+            u: None,
         };
         let text = serde_json::to_string(&wire).expect("encodes");
         assert_eq!(

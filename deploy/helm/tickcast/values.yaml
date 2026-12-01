@@ -56,8 +56,6 @@ pusher:
   appSecret: ""
   maxConnections: 0
   maxChannels: 500000
-  # Presence channels and client events need a single replica for now; a
-  # cluster refuses them.
   maxPresenceMembers: 100
   presenceJoinRate: 10
   # Let clients send `client-` events to each other on private and presence

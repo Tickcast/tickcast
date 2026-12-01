@@ -34,7 +34,7 @@ helm install realtime deploy/helm/tickcast -n realtime \
 | `pusher.maxChannels` | `500000` | Pusher subscriptions create no channel past this |
 | `pusher.maxPresenceMembers` | `100` | Users on one presence channel |
 | `pusher.presenceJoinRate` | `10` | Presence channels one connection may join per second; `0` is no limit |
-| `pusher.clientEvents` | `false` | Let clients send `client-` events; not in a cluster yet |
+| `pusher.clientEvents` | `false` | Let clients send `client-` events to each other |
 | `pusher.clientEventRate` | `10` | Client events per connection per second; `0` is no limit |
 | `env` | `{}` | Any other setting, by its `TICKCAST_*` environment variable |
 | `resources` | `{}` | |
