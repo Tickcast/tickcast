@@ -1,0 +1,14 @@
+{
+  "name": "tickcast-site",
+  "private": true,
+  "description": "The Tickcast website and documentation, built from the Markdown in this folder.",
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview"
+  },
+  "devDependencies": {
+    "vitepress": "1.6.4"
+  }
+}

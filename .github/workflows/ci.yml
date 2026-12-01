@@ -71,6 +71,24 @@ jobs:
         env:
           TICKCAST_BIN: ${{ github.workspace }}/target/debug/tickcast
 
+  site:
+    name: Website
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm ci
+      # Fails on a link to a page or repository file that does not exist,
+      # and on an include that finds nothing.
+      - run: npm run build
+
   deploy:
     name: Docker image and Helm chart
     runs-on: ubuntu-latest
